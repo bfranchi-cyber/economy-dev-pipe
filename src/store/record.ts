@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
-import type { ErrorCode } from '../engine/schemas.js';
+import { RecordSchema, type ErrorCode, type ServerRecord } from '../engine/schemas.js';
+import { getRepoPaths } from '../workspace/paths.js';
+import { getBlob } from './blobs.js';
 import { nodeFileLayer, type FileLayer } from './file-layer.js';
+import { errorCode, isMissingFile } from './fs-error.js';
 
 export type StoreResult<T> =
   { ok: true; data: T } | { ok: false; error: { code: ErrorCode; message: string } };
@@ -21,15 +23,7 @@ export interface RecordStoreOptions extends CommitRecordOptions {
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY']);
 const DEFAULT_RENAME_RETRIES = 5;
 const DEFAULT_RENAME_RETRY_DELAY_MS = 10;
-
-export function recordDirectory(home: string, repoId: string, ticketKey: string): string {
-  return join(home, repoId, ticketKey);
-}
-
-function errorCode(error: unknown): string | undefined {
-  if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
-  return typeof error.code === 'string' ? error.code : undefined;
-}
+const MISSING_RECORD_MESSAGE = 'Record does not exist';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -39,32 +33,50 @@ function storeError<T>(code: ErrorCode, message: string): StoreResult<T> {
   return { ok: false, error: { code, message } };
 }
 
-export async function loadRecord<T>(
+/** True for the store error that a Ticket without a record yet produces on load. */
+export function isMissingRecord(error: { message: string }): boolean {
+  return error.message.startsWith(MISSING_RECORD_MESSAGE);
+}
+
+export async function loadRecord(
   home: string,
   repoId: string,
   ticketKey: string,
   fileLayer: FileLayer = nodeFileLayer,
-): Promise<StoreResult<T>> {
-  const path = join(recordDirectory(home, repoId, ticketKey), 'record.yml');
+): Promise<StoreResult<ServerRecord>> {
+  const path = getRepoPaths(home, repoId, ticketKey).record;
   let contents: string;
   try {
     contents = await fileLayer.readFile(path, 'utf8');
   } catch (error) {
-    if (errorCode(error) === 'ENOENT') {
-      return storeError('E_RECORD_CORRUPT', `Record does not exist at ${path}.`);
+    if (isMissingFile(error)) {
+      return storeError('E_RECORD_CORRUPT', `${MISSING_RECORD_MESSAGE} at ${path}.`);
     }
     throw error;
   }
 
+  let record: ServerRecord;
   try {
-    const record: unknown = parse(contents);
-    if (record === null || typeof record !== 'object' || Array.isArray(record)) {
-      throw new Error('Record root must be a mapping.');
-    }
-    return { ok: true, data: record as T };
+    record = RecordSchema.parse(parse(contents));
   } catch (error) {
-    return storeError('E_RECORD_CORRUPT', `Cannot parse record at ${path}: ${errorMessage(error)}`);
+    return corruptRecord(path, error);
   }
+  for (const hash of Object.values(record.approved_versions)) {
+    try {
+      await getBlob(home, repoId, ticketKey, hash, { fileLayer });
+    } catch (error) {
+      if (errorCode(error) === 'E_RECORD_CORRUPT') return corruptRecord(path, error);
+      throw error;
+    }
+  }
+  return { ok: true, data: record };
+}
+
+function corruptRecord(path: string, error: unknown): StoreResult<never> {
+  return storeError(
+    'E_RECORD_CORRUPT',
+    `Cannot validate record at ${path}: ${errorMessage(error)}`,
+  );
 }
 
 async function renameWithRetry(
@@ -85,25 +97,31 @@ async function renameWithRetry(
   }
 }
 
-export async function commitRecord<T extends object>(
+export async function commitRecord(
   home: string,
   repoId: string,
   ticketKey: string,
-  record: T,
+  record: ServerRecord,
   options: CommitRecordOptions = {},
-): Promise<StoreResult<T>> {
+): Promise<StoreResult<ServerRecord>> {
+  const validatedRecord = RecordSchema.safeParse(record);
+  const paths = getRepoPaths(home, repoId, ticketKey);
+  if (!validatedRecord.success) {
+    return storeError(
+      'E_RECORD_CORRUPT',
+      `Cannot commit invalid record at ${paths.record}: ${validatedRecord.error.message}`,
+    );
+  }
   const fileLayer = options.fileLayer ?? nodeFileLayer;
-  const directory = recordDirectory(home, repoId, ticketKey);
-  const destination = join(directory, 'record.yml');
-  const temporary = join(directory, `.record-${randomUUID()}.tmp`);
+  const temporary = paths.temporaryRecord(randomUUID());
 
-  await fileLayer.mkdir(directory, { recursive: true });
-  await fileLayer.writeFile(temporary, stringify(record), 'utf8');
+  await fileLayer.mkdir(paths.ticketDirectory, { recursive: true });
+  await fileLayer.writeFile(temporary, stringify(validatedRecord.data), 'utf8');
   try {
     await renameWithRetry(
       fileLayer,
       temporary,
-      destination,
+      paths.record,
       options.retryDelayMs ?? DEFAULT_RENAME_RETRY_DELAY_MS,
       options.retryLimit ?? DEFAULT_RENAME_RETRIES,
     );
@@ -111,7 +129,7 @@ export async function commitRecord<T extends object>(
     await fileLayer.rm(temporary, { force: true });
     throw error;
   }
-  return loadRecord<T>(home, repoId, ticketKey, fileLayer);
+  return loadRecord(home, repoId, ticketKey, fileLayer);
 }
 
 export function createRecordStore(options: RecordStoreOptions) {
@@ -122,10 +140,10 @@ export function createRecordStore(options: RecordStoreOptions) {
     retryLimit: options.retryLimit,
   };
   return {
-    load<T>(ticketKey: string): Promise<StoreResult<T>> {
-      return loadRecord<T>(options.home, options.repoId, ticketKey, fileLayer);
+    load(ticketKey: string): Promise<StoreResult<ServerRecord>> {
+      return loadRecord(options.home, options.repoId, ticketKey, fileLayer);
     },
-    commit<T extends object>(ticketKey: string, record: T): Promise<StoreResult<T>> {
+    commit(ticketKey: string, record: ServerRecord): Promise<StoreResult<ServerRecord>> {
       return commitRecord(options.home, options.repoId, ticketKey, record, commitOptions);
     },
   };

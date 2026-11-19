@@ -7,6 +7,8 @@ import { once } from 'node:events';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { afterEach, describe, expect, it } from 'vitest';
+import { commitRecord, loadRecord } from '../../src/store/record.js';
+import { makeRecord } from '../store/record-fixtures.js';
 
 const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const directories: string[] = [];
@@ -78,6 +80,53 @@ describe('MCP skeleton', () => {
     }
   }, 20_000);
 
+  it('refuses a Run from a previous server process over stdio', async () => {
+    const home = await makeHome();
+    const first = new Client({ name: 'first-boot-test', version: '1.0.0' });
+    await first.connect(makeTransport(home));
+    const issued = parseToolResult(
+      await first.callTool({ name: 'state_get', arguments: { key: 'FAKE-1' } }),
+    ) as { ok: boolean; data: { run: { id: string; stage: string; persona: string } } };
+    await first.close();
+    await waitForLockRelease(home);
+
+    const second = new Client({ name: 'second-boot-test', version: '1.0.0' });
+    await second.connect(makeTransport(home));
+    try {
+      const advanced = parseToolResult(
+        await second.callTool({
+          name: 'state_advance',
+          arguments: { key: 'FAKE-1', run: issued.data.run, status: 0 },
+        }),
+      );
+      expect(advanced).toMatchObject({ ok: false, error: { code: 'E_STALE_RUN' } });
+    } finally {
+      await second.close();
+    }
+  }, 20_000);
+
+  it('leaves a pending effect with no registered executor pending over stdio', async () => {
+    const home = await makeHome();
+    await commitRecord(home, 'agentflow', 'FAKE-1', {
+      ...makeRecord(),
+      pending: [{ kind: 'unregistered-effect', key: 'E-1', done: false }],
+    });
+    const client = new Client({ name: 'pending-effect-test', version: '1.0.0' });
+    await client.connect(makeTransport(home));
+    try {
+      const result = parseToolResult(
+        await client.callTool({ name: 'state_get', arguments: { key: 'FAKE-1' } }),
+      );
+      expect(result).toMatchObject({ ok: false });
+      expect(await loadRecord(home, 'agentflow', 'FAKE-1')).toMatchObject({
+        ok: true,
+        data: { pending: [{ kind: 'unregistered-effect', done: false }] },
+      });
+    } finally {
+      await client.close();
+    }
+  }, 20_000);
+
   it('refuses a second server for the same repo and emits no diagnostic stdout', async () => {
     const home = await makeHome();
     const firstClient = new Client({ name: 'lock-holder-test', version: '1.0.0' });
@@ -132,6 +181,19 @@ describe('MCP skeleton', () => {
     }
   }, 20_000);
 });
+
+async function waitForLockRelease(home: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const released = await stat(join(home, 'agentflow', 'lock')).then(
+      () => false,
+      () => true,
+    );
+    if (released) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error('The repo lock was never released.');
+}
 
 async function waitForLog(home: string, text: string): Promise<void> {
   const deadline = Date.now() + 10_000;

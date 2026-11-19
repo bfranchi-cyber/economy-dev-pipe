@@ -64,7 +64,7 @@ const decisionsByGate = {
   push: ['approve', 'edit_walkthrough', 'edit_rework', 'reject'],
   ask_human: ['continue', 'escalate', 'edit_plan', 'stop'],
   confirm_action: ['approve', 'reject'],
-} as const satisfies Record<GateKind, readonly string[]>;
+} as const satisfies { [K in GateKind]: readonly string[] };
 
 export const GateDecisionSchema = z.enum([...new Set(Object.values(decisionsByGate).flat())]);
 export type GateDecision = z.infer<typeof GateDecisionSchema>;
@@ -137,12 +137,14 @@ export const CountersSchema = z
   .strict();
 export type Counters = z.infer<typeof CountersSchema>;
 
+const IsoTimestampSchema = z.string().datetime({ offset: true });
+
 export const RunSchema = z
   .object({
     id: z.string().min(1),
     stage: StageSchema,
     persona: z.string().min(1),
-    started_at: z.string().datetime({ offset: true }).optional(),
+    started_at: IsoTimestampSchema.optional(),
   })
   .strict();
 export type Run = z.infer<typeof RunSchema>;
@@ -276,6 +278,64 @@ export const StateSchema = z
   .strict();
 export type State = z.infer<typeof StateSchema>;
 
+const RecordHashSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
+export const PendingEffectSchema = z
+  .object({
+    kind: z.string().min(1),
+    key: z.string().min(1),
+    done: z.boolean().optional(),
+  })
+  .strict();
+
+const SnapshotSchema = z
+  .object({
+    id: z.string().min(1).optional(),
+    head: z.string().min(1).optional(),
+    created_at: IsoTimestampSchema.optional(),
+    paths: z.array(z.string()),
+  })
+  .strict();
+
+export const ToolErrorSchema = z
+  .object({
+    code: ErrorCodeSchema,
+    message: z.string().min(1),
+    details: z.array(z.unknown()).optional(),
+  })
+  .strict();
+
+export const ToolEnvelopeSchema = z.union([
+  z.object({ ok: z.literal(true), data: z.unknown() }).strict(),
+  z.object({ ok: z.literal(false), error: ToolErrorSchema }).strict(),
+]);
+
+const LastAdvanceSchema = z
+  .object({
+    run_id: z.string().min(1),
+    status: StatusCodeSchema,
+    envelope: ToolEnvelopeSchema,
+  })
+  .strict();
+
+export const RecordSchema = z
+  .object({
+    state: StateSchema,
+    boot_id: z.string().min(1),
+    last_advance: LastAdvanceSchema.optional(),
+    counters: CountersSchema,
+    next_ids: z.record(z.string().min(1), z.number().int().nonnegative()),
+    pending: z.array(PendingEffectSchema),
+    memlog_entries: z.number().int().nonnegative(),
+    approved_versions: z.record(z.string().min(1), RecordHashSchema),
+    config_digest: RecordHashSchema,
+    gate_records: z.array(z.unknown()),
+    run_reports: z.record(z.string().min(1), z.unknown()),
+    snapshots: z.record(z.string().min(1), SnapshotSchema),
+  })
+  .strict();
+export type ServerRecord = z.infer<typeof RecordSchema>;
+
 export const EffectSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('run_persona'), run: RunSchema }).strict(),
   z
@@ -291,18 +351,6 @@ export const EffectSchema = z.discriminatedUnion('type', [
 ]);
 export type Effect = z.infer<typeof EffectSchema>;
 
-export const ToolErrorSchema = z
-  .object({
-    code: ErrorCodeSchema,
-    message: z.string().min(1),
-    details: z.array(z.unknown()).optional(),
-  })
-  .strict();
-
-export const ToolEnvelopeSchema = z.union([
-  z.object({ ok: z.literal(true), data: z.unknown() }).strict(),
-  z.object({ ok: z.literal(false), error: ToolErrorSchema }).strict(),
-]);
 export type ToolEnvelope<T = unknown> =
   { ok: true; data: T } | { ok: false; error: z.infer<typeof ToolErrorSchema> };
 

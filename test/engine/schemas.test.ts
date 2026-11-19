@@ -11,6 +11,7 @@ import {
   GoalPhaseSchema,
   GoalStatusSchema,
   RunSchema,
+  RecordSchema,
   StageSchema,
   StateSchema,
   StatusCodeSchema,
@@ -265,6 +266,59 @@ describe('engine schemas', () => {
       ToolEnvelopeSchema.parse({
         ok: false,
         error: { code: 'E_NOT_REAL', message: 'No.' },
+      }),
+    ).toThrow();
+  });
+
+  it('validates the persistent server record and its nested journal, timestamps, and hashes', () => {
+    const record = {
+      state,
+      boot_id: 'boot-1',
+      counters,
+      next_ids: { run: 1 },
+      pending: [
+        { kind: 'push', key: 'R-1' },
+        { kind: 'commit', key: 'R-2', done: true },
+      ],
+      last_advance: {
+        run_id: 'R-3',
+        status: 0,
+        envelope: { ok: true, data: { state: { stage: 'spec' } } },
+      },
+      memlog_entries: 0,
+      approved_versions: { spec: 'a'.repeat(64) },
+      config_digest: 'b'.repeat(64),
+      gate_records: [],
+      run_reports: {},
+      snapshots: {},
+    };
+
+    expect(RecordSchema.parse(record)).toEqual(record);
+    expect(() => RecordSchema.parse({ ...record, surprise: true })).toThrow();
+    expect(() => {
+      const missingBootId = { ...record } as Record<string, unknown>;
+      delete missingBootId.boot_id;
+      RecordSchema.parse(missingBootId);
+    }).toThrow();
+    expect(() =>
+      RecordSchema.parse({
+        ...record,
+        state: { ...state, run: { ...run, started_at: 'not-a-timestamp' } },
+      }),
+    ).toThrow();
+    expect(() => RecordSchema.parse({ ...record, config_digest: 'A'.repeat(64) })).toThrow();
+    expect(() => RecordSchema.parse({ ...record, pending: [{ kind: 'push' }] })).toThrow();
+    expect(() =>
+      RecordSchema.parse({ ...record, pending: [{ kind: 'push', key: 'R-1', done: 'yes' }] }),
+    ).toThrow();
+    expect(() =>
+      RecordSchema.parse({
+        ...record,
+        last_advance: {
+          run_id: 'R-3',
+          status: 0,
+          envelope: { ok: false, error: { code: 'E_NOT_REAL', message: 'No.' } },
+        },
       }),
     ).toThrow();
   });

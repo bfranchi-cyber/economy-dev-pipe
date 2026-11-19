@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, stat, unlink, utimes } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { errorCode, isMissingFile } from './fs-error.js';
 
 export interface LockClock {
   now(): number;
@@ -9,13 +11,15 @@ export interface LockClock {
   ): ReturnType<typeof setInterval>;
   clearInterval(timer: ReturnType<typeof setInterval>): void;
   sleep(milliseconds: number): Promise<void>;
+  setMtime(path: string, milliseconds: number): Promise<void>;
 }
 
 export interface LockOptions {
   clock?: LockClock;
   retryIntervalMs?: number;
   startupWaitMs?: number;
-  staleAfterMs?: number;
+  /** Receives a heartbeat failure other than a missing lock file. Without it the failure propagates to the clock's timer. */
+  onHeartbeatError?(error: unknown): void;
 }
 
 export interface RepoLock {
@@ -40,45 +44,59 @@ const systemClock: LockClock = {
   setInterval: (callback, milliseconds) => setInterval(() => void callback(), milliseconds),
   clearInterval: (timer) => clearInterval(timer),
   sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  setMtime: async (path, milliseconds) => {
+    const timestamp = new Date(milliseconds);
+    await utimes(path, timestamp, timestamp);
+  },
 };
 
+const STALE_LOCK_AFTER_MS = 90_000;
 const WAIT_INTERVAL_MS = 100;
 const HEARTBEAT_INTERVAL_MS = 30_000;
-const STALE_LOCK_AFTER_MS = 90_000;
 const STARTUP_WAIT_MS = 10_000;
 
-function hasErrorCode(error: unknown, code: string): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === code;
+/** Reads the holder pid from lock contents, if the lock names one. */
+export function parseHolderPid(contents: string): number | undefined {
+  const match = /^pid:\s*(\d+)\s*$/m.exec(contents);
+  return match ? Number(match[1]) : undefined;
 }
 
-function isMissingFile(error: unknown): boolean {
-  return hasErrorCode(error, 'ENOENT');
+/** A lock is stale when its mtime is more than 90 seconds old, regardless of pid. */
+export function isLockStale(mtimeMs: number, now: number): boolean {
+  return now - mtimeMs > STALE_LOCK_AFTER_MS;
 }
 
-function isLockAlreadyExists(error: unknown): boolean {
-  return hasErrorCode(error, 'EEXIST');
-}
-
-async function holderPid(lockPath: string): Promise<number | undefined> {
+/** Removes a file; returns false when it was already gone. */
+export async function unlinkIfPresent(path: string): Promise<boolean> {
   try {
-    const contents = await readFile(lockPath, 'utf8');
-    const match = /^pid:\s*(\d+)\s*$/m.exec(contents);
-    return match ? Number(match[1]) : undefined;
+    await unlink(path);
+    return true;
+  } catch (error) {
+    if (isMissingFile(error)) return false;
+    throw error;
+  }
+}
+
+/** Reads lock contents; undefined when the lock file is already gone. */
+export async function readLockIfPresent(lockPath: string): Promise<string | undefined> {
+  try {
+    return await readFile(lockPath, 'utf8');
   } catch (error) {
     if (isMissingFile(error)) return undefined;
     throw error;
   }
 }
 
-async function removeIfStale(
-  lockPath: string,
-  staleAfterMs: number,
-  now: number,
-): Promise<boolean> {
+async function readHolderPid(lockPath: string): Promise<number | undefined> {
+  const contents = await readLockIfPresent(lockPath);
+  return contents === undefined ? undefined : parseHolderPid(contents);
+}
+
+async function removeIfStale(lockPath: string, now: number): Promise<boolean> {
   try {
     const details = await stat(lockPath);
-    if (now - details.mtimeMs <= staleAfterMs) return false;
-    await unlink(lockPath);
+    if (!isLockStale(details.mtimeMs, now)) return false;
+    await unlinkIfPresent(lockPath);
     return true;
   } catch (error) {
     if (isMissingFile(error)) return true;
@@ -86,22 +104,23 @@ async function removeIfStale(
   }
 }
 
-async function createLock(lockPath: string): Promise<boolean> {
+async function createLock(lockPath: string, contents: string): Promise<boolean> {
   await mkdir(dirname(lockPath), { recursive: true });
   try {
     const handle = await open(lockPath, 'wx');
     try {
-      await handle.writeFile(`pid: ${process.pid}\n`, 'utf8');
+      await handle.writeFile(contents, 'utf8');
     } finally {
       await handle.close();
     }
     return true;
   } catch (error) {
-    if (isLockAlreadyExists(error)) return false;
+    if (errorCode(error) === 'EEXIST') return false;
     throw error;
   }
 }
 
+/** Takes the repo lock, waiting up to startupWaitMs for a fresh holder to go away, and heartbeats it. */
 export async function acquireRepoLock(
   lockPath: string,
   options: LockOptions = {},
@@ -109,23 +128,24 @@ export async function acquireRepoLock(
   const clock = options.clock ?? systemClock;
   const retryIntervalMs = options.retryIntervalMs ?? WAIT_INTERVAL_MS;
   const startupWaitMs = options.startupWaitMs ?? STARTUP_WAIT_MS;
-  const staleAfterMs = options.staleAfterMs ?? STALE_LOCK_AFTER_MS;
   const deadline = clock.now() + startupWaitMs;
+  // The token tells this holder's lock apart from one a newer holder writes after a takeover.
+  const contents = `pid: ${process.pid}\ntoken: ${randomUUID()}\n`;
 
   for (;;) {
-    if (await createLock(lockPath)) break;
-    if (await removeIfStale(lockPath, staleAfterMs, clock.now())) continue;
-    if (clock.now() >= deadline) throw new LockHeldError(await holderPid(lockPath), lockPath);
+    if (await createLock(lockPath, contents)) break;
+    if (await removeIfStale(lockPath, clock.now())) continue;
+    if (clock.now() >= deadline) throw new LockHeldError(await readHolderPid(lockPath), lockPath);
     await clock.sleep(Math.min(retryIntervalMs, deadline - clock.now()));
   }
 
   const heartbeat = clock.setInterval(async () => {
-    const now = new Date(clock.now());
     try {
-      await utimes(lockPath, now, now);
+      await clock.setMtime(lockPath, clock.now());
     } catch (error) {
       if (isMissingFile(error)) return;
-      throw error;
+      if (!options.onHeartbeatError) throw error;
+      options.onHeartbeatError(error);
     }
   }, HEARTBEAT_INTERVAL_MS);
   let released = false;
@@ -134,7 +154,13 @@ export async function acquireRepoLock(
       if (released) return;
       released = true;
       clock.clearInterval(heartbeat);
-      await unlink(lockPath);
+      await removeLockIfHeld(lockPath, contents);
     },
   };
+}
+
+/** Removes the lock only while it still holds this holder's contents; a newer holder's lock stays. */
+async function removeLockIfHeld(lockPath: string, contents: string): Promise<void> {
+  if ((await readLockIfPresent(lockPath)) !== contents) return;
+  await unlinkIfPresent(lockPath);
 }

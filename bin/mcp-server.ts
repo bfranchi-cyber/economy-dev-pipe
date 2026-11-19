@@ -1,13 +1,14 @@
 import { appendFile, mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { createBootId } from '../src/store/boot.js';
 import { acquireRepoLock, type RepoLock } from '../src/store/lock.js';
 import { repoId as calculateRepoId } from '../src/workspace/repo-id.js';
 import { createStateTools } from '../src/tools/state.js';
+import { repoLockPath } from '../src/workspace/paths.js';
 
 const VERSION = '0.0.0';
 
@@ -43,11 +44,16 @@ async function main(): Promise<void> {
     : await calculateRepoId(async () => cwd);
   const home = process.env.AGENTFLOW_HOME ?? homedir() + '/.agentflow';
   const storageRepoId = process.env.AGENTFLOW_HOME ? 'agentflow' : repositoryId;
-  const lockPath = join(home, storageRepoId, 'lock');
+  const lockPath = repoLockPath(home, storageRepoId);
   let lock: RepoLock | undefined;
 
   try {
-    lock = await acquireRepoLock(lockPath, { startupWaitMs: 0 });
+    lock = await acquireRepoLock(lockPath, {
+      startupWaitMs: 0,
+      onHeartbeatError: (error) => {
+        void writeDiagnostic(`Lock heartbeat failed: ${String(error)}`);
+      },
+    });
   } catch (error) {
     await writeDiagnostic(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
@@ -57,7 +63,7 @@ async function main(): Promise<void> {
   const stateTools = createStateTools({
     home,
     repoId: storageRepoId,
-    bootId: randomUUID(),
+    bootId: createBootId(),
   });
   const server = new McpServer({ name: 'agentflow', version: VERSION });
   server.registerTool(

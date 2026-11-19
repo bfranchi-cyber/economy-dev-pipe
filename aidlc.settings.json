@@ -3,7 +3,72 @@
   "models": {
     "schemaVersion": 1,
     "agents": {
+      "architect": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "architecture-reviewer": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "aws-platform": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "compliance": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "composer": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "delivery": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "design": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
       "developer": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "devsecops": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "operations": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "pipeline-deploy": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "product": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "product-lead": {
+        "model": {
+          "claude": "gpt-6-luna"
+        }
+      },
+      "quality": {
         "model": {
           "claude": "gpt-6-luna"
         }
