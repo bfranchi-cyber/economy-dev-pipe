@@ -5,7 +5,7 @@ import { DEFAULT_GRAPH } from '../../src/engine/stage-graph.js';
 import { decideRow, makeEvent } from './graph-row-fixtures.js';
 
 describe('Expected demo: table-driven walk of the Stage Graph', () => {
-  it('visits every graph row G-1 through G-55 exactly once', () => {
+  it('visits every graph row G-1 through G-56 exactly once', () => {
     const visited = DEFAULT_GRAPH.rows.map((row) => {
       const result = decideRow(row);
       expect(result.error).toBeUndefined();
@@ -13,9 +13,9 @@ describe('Expected demo: table-driven walk of the Stage Graph', () => {
       return result.row_id;
     });
 
-    expect(visited).toHaveLength(55);
-    expect(new Set(visited).size).toBe(55);
-    expect(visited).toEqual(Array.from({ length: 55 }, (_, index) => `G-${index + 1}`));
+    expect(visited).toHaveLength(56);
+    expect(new Set(visited).size).toBe(56);
+    expect(visited).toEqual(Array.from({ length: 56 }, (_, index) => `G-${index + 1}`));
   });
 
   it('refuses every other Stage and event-type pair without changing State', () => {

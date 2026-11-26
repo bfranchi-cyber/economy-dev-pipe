@@ -120,6 +120,7 @@ function conditionMatches(row: GraphRow, state: State, event: Event): boolean {
       'escalate',
       'edit_plan',
       'stop',
+      'reopen_gate',
     ].includes(condition) ||
     condition.startsWith('approve_')
   ) {
@@ -197,6 +198,7 @@ function targetStage(target: StageRef, state: State): Stage | undefined {
   if (target === 'resume_stage') return state.previous_stage ?? state.stage;
   if (target === 'previous_stage') return state.previous_stage;
   if (target === 'revision_run') return state.spec_or_plan ?? 'spec';
+  if (target === 'reopen_gate') return state.reopen_stage;
   return target;
 }
 
@@ -291,25 +293,18 @@ function updateCursor(
   return { ...state, cursor: { ...cursor, goal, phase, goals } };
 }
 
-function withPendingAction(state: State, target: Stage, event: Event): State {
-  if (target !== 'confirm_action') return state;
-  if (event.type === 'stop_ticket')
-    return {
-      ...state,
-      previous_stage: state.stage,
-      pending_action: 'stop',
-      ticket_key: state.ticket_key,
-    };
-  if (event.type === 'skip_ticket')
-    return {
-      ...state,
-      previous_stage: state.stage,
-      pending_action: 'skip',
-      ticket_key: state.ticket_key,
-    };
-  if (event.type === 'start_ticket' && event.restart)
-    return { ...state, previous_stage: state.stage, pending_action: 'restart' };
-  return state;
+function requestedAction(event: Event): 'stop' | 'skip' | 'restart' | undefined {
+  if (event.type === 'stop_ticket') return 'stop';
+  if (event.type === 'skip_ticket') return 'skip';
+  if (event.type === 'start_ticket' && event.restart) return 'restart';
+  return undefined;
+}
+
+/** `requestedFrom` is the Stage the request came from, read before the move to confirm_action. */
+function withPendingAction(state: State, target: Stage, event: Event, requestedFrom: Stage): State {
+  const pending_action = requestedAction(event);
+  if (target !== 'confirm_action' || pending_action === undefined) return state;
+  return { ...state, previous_stage: requestedFrom, pending_action };
 }
 
 function updateGateCounter(state: State, event: GateEvent): State {
@@ -361,6 +356,16 @@ function updateReturnedGoals(state: State, row: GraphRow, event: Event): State {
   );
 }
 
+/** The optional State fields a Stage transition or Gate decision may clear. */
+type ClearableStateField = 'previous_stage' | 'pending_action' | 'reopen_stage';
+
+/** Returns a copy of the State with the named optional fields removed, not set to undefined. */
+export function withoutStateFields(state: State, ...keys: ClearableStateField[]): State {
+  const copy: State = { ...state };
+  for (const key of keys) Reflect.deleteProperty(copy, key);
+  return copy;
+}
+
 function stateForTarget(
   state: State,
   target: Stage,
@@ -375,8 +380,12 @@ function stateForTarget(
     last_report: reportFor(event, row) ?? state.last_report,
   };
   next = updateCursor(next, target, row, event, graph);
-  next = withPendingAction(next, target, event);
+  next = withPendingAction(next, target, event, state.stage);
   if (row.to === 'resume_stage') next = { ...next, previous_stage: undefined };
+  if (row.to === 'reopen_gate') {
+    const waits = next.waits.filter((reason) => reason !== 'ask_human');
+    next = { ...withoutStateFields(next, 'reopen_stage'), waits };
+  }
   if (row.event === 'planner_output') next = updateCounters(next, { type: 'patch_plan_drafted' });
   if (row.to === 'escalation') next = updateCounters(next, { type: 'escalation_gate_opened' });
   const gate = gateEvent(event);
@@ -456,6 +465,13 @@ export function decide(
   const gate = gateEvent(event);
   if (gate && gate.gate.kind !== matchingGate(state, graph)) {
     return invalidTransition(state, 'The Gate decision does not match the current Stage.');
+  }
+  if (
+    gate?.gate.kind === 'ask_human' &&
+    gate.gate.decision === 'reopen_gate' &&
+    state.waits.includes('ask_human') === false
+  ) {
+    return invalidTransition(state, 'Re-opening a Gate requires an artifact_changed Ask Human.');
   }
   const row = rowFor(state, event, graph);
   if (!row) return invalidTransition(state, 'No Stage Graph row matches the current event.');

@@ -29,6 +29,7 @@ function makeRecord(): ServerRecord {
     approved_versions: {},
     config_digest: 'a'.repeat(64),
     gate_records: [],
+    pending_gates: [],
     run_reports: {},
     snapshots: {},
   };

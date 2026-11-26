@@ -25,7 +25,8 @@ export type GraphEvent =
   | 'planner_output'
   | 'stop_ticket'
   | 'skip_ticket';
-export type DynamicStageRef = 'same_phase' | 'revision_run' | 'resume_stage' | 'previous_stage';
+export type DynamicStageRef =
+  'same_phase' | 'revision_run' | 'resume_stage' | 'previous_stage' | 'reopen_gate';
 export type StageRef = Stage | DynamicStageRef;
 export type StageSource = Stage | 'non_terminal_stages' | 'no_intent_record' | readonly Stage[];
 
@@ -95,7 +96,10 @@ const gateDefinitions: Partial<Record<GateKind, GateDefinition>> = {
   escalation: { stage: 'escalation', decisions: ['approve', 'edit', 'reject'] },
   push: { stage: 'push', decisions: ['approve', 'edit_walkthrough', 'edit_rework', 'reject'] },
   correct_course: { stage: 'correct_course', decisions: ['approve', 'edit', 'reject'] },
-  ask_human: { stage: 'ask_human', decisions: ['continue', 'escalate', 'edit_plan', 'stop'] },
+  ask_human: {
+    stage: 'ask_human',
+    decisions: ['continue', 'escalate', 'edit_plan', 'stop', 'reopen_gate'],
+  },
   confirm_action: { stage: 'confirm_action', decisions: ['approve', 'reject'] },
 };
 
@@ -191,13 +195,14 @@ const rowDefinitions: readonly RowDefinition[] = [
   ['G-46', 'ask_human', 'gate_decision', 'escalate', 'escalation', 'gate', 'escalate'],
   ['G-47', 'ask_human', 'gate_decision', 'edit_plan', 'patch_plan', 'gate', 'edit_plan'],
   ['G-48', 'ask_human', 'gate_decision', 'stop', 'stopped', 'gate', 'stop'],
-  ['G-49', 'non_terminal_stages', 'stop_ticket', 'ticket_key', 'confirm_action', 'tool'],
-  ['G-50', 'no_intent_record', 'skip_ticket', 'ticket_key', 'confirm_action', 'tool'],
-  ['G-51', 'stopped', 'start_ticket', 'restart', 'confirm_action', 'tool'],
-  ['G-52', 'confirm_action', 'gate_decision', 'approve_stop', 'stopped', 'gate', 'approve'],
-  ['G-53', 'confirm_action', 'gate_decision', 'approve_skip', 'skipped', 'gate', 'approve'],
-  ['G-54', 'confirm_action', 'gate_decision', 'approve_restart', 'spec', 'gate', 'approve'],
-  ['G-55', 'confirm_action', 'gate_decision', 'reject', 'previous_stage', 'gate', 'reject'],
+  ['G-49', 'ask_human', 'gate_decision', 'reopen_gate', 'reopen_gate', 'gate', 'reopen_gate'],
+  ['G-50', 'non_terminal_stages', 'stop_ticket', 'ticket_key', 'confirm_action', 'tool'],
+  ['G-51', 'no_intent_record', 'skip_ticket', 'ticket_key', 'confirm_action', 'tool'],
+  ['G-52', 'stopped', 'start_ticket', 'restart', 'confirm_action', 'tool'],
+  ['G-53', 'confirm_action', 'gate_decision', 'approve_stop', 'stopped', 'gate', 'approve'],
+  ['G-54', 'confirm_action', 'gate_decision', 'approve_skip', 'skipped', 'gate', 'approve'],
+  ['G-55', 'confirm_action', 'gate_decision', 'approve_restart', 'spec', 'gate', 'approve'],
+  ['G-56', 'confirm_action', 'gate_decision', 'reject', 'previous_stage', 'gate', 'reject'],
 ];
 
 const rows: GraphRow[] = rowDefinitions.map(
@@ -233,9 +238,14 @@ function rowSources(source: StageSource, graph: StageGraph): readonly Stage[] {
 }
 
 function rowTargets(target: StageRef, source: Stage): readonly Stage[] {
-  if (target === 'same_phase' || target === 'resume_stage' || target === 'previous_stage')
+  if (
+    target === 'same_phase' ||
+    target === 'resume_stage' ||
+    target === 'previous_stage' ||
+    target === 'reopen_gate'
+  )
     return [source];
-  if (target === 'revision_run') return ['spec', 'plan'];
+  if (target === 'revision_run') return ['spec', 'plan', 'correct_course'];
   return [target];
 }
 
@@ -290,7 +300,9 @@ function validateRows(graph: StageGraph): void {
       }
     }
     if (
-      !['same_phase', 'revision_run', 'resume_stage', 'previous_stage'].includes(row.to) &&
+      !['same_phase', 'revision_run', 'resume_stage', 'previous_stage', 'reopen_gate'].includes(
+        row.to,
+      ) &&
       (!isStage(row.to) || !graph.stages[row.to])
     ) {
       throw new Error(`Graph row ${row.id} targets an undefined Stage.`);

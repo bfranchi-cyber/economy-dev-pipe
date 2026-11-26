@@ -12,6 +12,37 @@ function decision(state: State, event: Event) {
 }
 
 describe('decide', () => {
+  it('G-49 reopens the matching approval Stage and clears the Ask Human wait context', () => {
+    const state = StateSchema.parse({
+      stage: 'ask_human',
+      waits: ['ask_human'],
+      previous_stage: 'implement:green',
+      reopen_stage: 'correct_course',
+    });
+    const result = decision(state, {
+      type: 'gate_decision',
+      gate: { kind: 'ask_human', decision: 'reopen_gate' },
+    });
+
+    expect(result).toMatchObject({ row_id: 'G-49', state: { stage: 'correct_course', waits: [] } });
+    expect(result.state).not.toHaveProperty('reopen_stage');
+    expect(result.state.reopen_stage).toBeUndefined();
+  });
+
+  it('G-49 refuses to reopen a Gate without reopen_stage', () => {
+    const state = StateSchema.parse({ stage: 'ask_human', waits: ['ask_human'] });
+    const result = decision(state, {
+      type: 'gate_decision',
+      gate: { kind: 'ask_human', decision: 'reopen_gate' },
+    });
+
+    expect(result).toMatchObject({
+      state,
+      effects: [],
+      error: { code: 'E_INVALID_TRANSITION' },
+    });
+  });
+
   it('returns E_INVALID_TRANSITION and leaves State unchanged when no row matches', () => {
     const state = StateSchema.parse({ stage: 'done' });
     const result = decision(state, { type: 'stop_ticket' });
@@ -74,5 +105,51 @@ describe('decide', () => {
       result: 'success',
     });
     expect(ended.effects).toEqual([{ type: 'end', stage: 'done' }]);
+  });
+
+  it('G-50 records the Stage a stop request came from, and a rejected stop returns to it', () => {
+    const requested = decision(StateSchema.parse({ stage: 'spec' }), { type: 'stop_ticket' });
+
+    expect(requested).toMatchObject({
+      row_id: 'G-50',
+      state: { stage: 'confirm_action', pending_action: 'stop', previous_stage: 'spec' },
+    });
+    const rejected = decision(requested.state, {
+      type: 'gate_decision',
+      gate: { kind: 'confirm_action', decision: 'reject' },
+    });
+    expect(rejected).toMatchObject({ row_id: 'G-56', state: { stage: 'spec' } });
+  });
+
+  it('G-51 records start as the Stage a skip request came from, and a rejected skip returns to it', () => {
+    const requested = decision(StateSchema.parse({ stage: 'start' }), { type: 'skip_ticket' });
+
+    expect(requested).toMatchObject({
+      row_id: 'G-51',
+      state: { stage: 'confirm_action', pending_action: 'skip', previous_stage: 'start' },
+    });
+    const rejected = decision(requested.state, {
+      type: 'gate_decision',
+      gate: { kind: 'confirm_action', decision: 'reject' },
+    });
+    expect(rejected).toMatchObject({ row_id: 'G-56', state: { stage: 'start' } });
+  });
+
+  it('G-52 records stopped as the Stage a restart request came from, and a rejected restart returns to it', () => {
+    const requested = decision(StateSchema.parse({ stage: 'stopped' }), {
+      type: 'start_ticket',
+      ticket_key: 'T-1',
+      restart: true,
+    });
+
+    expect(requested).toMatchObject({
+      row_id: 'G-52',
+      state: { stage: 'confirm_action', pending_action: 'restart', previous_stage: 'stopped' },
+    });
+    const rejected = decision(requested.state, {
+      type: 'gate_decision',
+      gate: { kind: 'confirm_action', decision: 'reject' },
+    });
+    expect(rejected).toMatchObject({ row_id: 'G-56', state: { stage: 'stopped' } });
   });
 });

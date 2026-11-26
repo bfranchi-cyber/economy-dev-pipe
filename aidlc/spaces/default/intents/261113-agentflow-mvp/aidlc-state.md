@@ -47,6 +47,11 @@
 
 - **Skeleton Stance**: on
 
+
+
+
+- **Construction Verification Command**: npm run typecheck && npm run lint && npm run format:check && npx vitest run test/engine test/store test/workspace test/run test/tools test/e2e
+
 ## Phase Progress
 <!-- Status values: Pending, Active, Verified, Skipped -->
 
@@ -107,7 +112,7 @@
 - **Current Stage**: code-generation
 - **Next Stage**: build-and-test
 - **Status**: Running
-- **Last Updated**: 2026-11-13T19:11:37Z
+- **Last Updated**: 2026-11-19T11:41:13Z
 
 ## Session Resume Point
 - **Last Completed Stage**: delivery-planning

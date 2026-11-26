@@ -7,7 +7,15 @@ import { z } from 'zod';
 import { createBootId } from '../src/store/boot.js';
 import { acquireRepoLock, type RepoLock } from '../src/store/lock.js';
 import { repoId as calculateRepoId } from '../src/workspace/repo-id.js';
-import { createStateTools } from '../src/tools/state.js';
+import {
+  AskHumanReasonSchema,
+  GateDecisionSchema,
+  TicketKeySchema,
+} from '../src/engine/schemas.js';
+import { confirmDescriptor } from '../src/gates/channel.js';
+import { createJiraSource } from '../src/remote/jira.js';
+import { createDocTools } from '../src/tools/doc.js';
+import { createTicketTools } from '../src/tools/ticket.js';
 import { repoLockPath } from '../src/workspace/paths.js';
 
 const VERSION = '0.0.0';
@@ -60,19 +68,72 @@ async function main(): Promise<void> {
     return;
   }
 
-  const stateTools = createStateTools({
+  const bootId = createBootId();
+  const server = new McpServer({ name: 'agentflow', version: VERSION });
+  // The Jira source reads its credentials per call, so a missing variable fails only Jira calls.
+  // The client's capabilities exist only after initialize, so they are read on each call.
+  const ticketTools = createTicketTools({
     home,
     repoId: storageRepoId,
-    bootId: createBootId(),
+    bootId,
+    workspaceRoot: cwd,
+    source: createJiraSource({ env: process.env, fetch }),
+    gate: {
+      elicit: (form) => server.server.elicitInput(form),
+      capabilities: () => server.server.getClientCapabilities(),
+    },
   });
-  const server = new McpServer({ name: 'agentflow', version: VERSION });
+  const docTools = createDocTools({ home, repoId: storageRepoId, bootId, workspaceRoot: cwd });
+  server.registerTool(
+    'start_ticket',
+    {
+      description:
+        'List the In Execution Tickets that can be started, or start one by key (Conductor-only).',
+      inputSchema: {
+        key: TicketKeySchema.optional(),
+        restart: z.boolean().optional(),
+        run_id: z.string().optional(),
+      },
+    },
+    async (input) => textResult(await ticketTools.start_ticket(input)),
+  );
+  server.registerTool(
+    'stop_ticket',
+    {
+      description: 'Ask the human to confirm stopping a Ticket (Conductor-only).',
+      inputSchema: { key: TicketKeySchema, run_id: z.string().optional() },
+    },
+    async (input) => textResult(await ticketTools.stop_ticket(input)),
+  );
+  server.registerTool(
+    'skip_ticket',
+    {
+      description: 'Ask the human to confirm skipping a Ticket (Conductor-only).',
+      inputSchema: { key: TicketKeySchema, run_id: z.string().optional() },
+    },
+    async (input) => textResult(await ticketTools.skip_ticket(input)),
+  );
+  server.registerTool(
+    'commit_prepare',
+    {
+      description: 'Commit exactly the files one Run changed on the Feature Branch (Persona-only).',
+      inputSchema: {
+        key: TicketKeySchema,
+        run_id: z.string().min(1),
+        goal_id: z.string().min(1),
+        phase: z.string().min(1),
+        summary: z.string().min(1),
+      },
+    },
+    async (input) => textResult(await ticketTools.commit_prepare(input)),
+  );
   server.registerTool(
     'state_get',
     {
       description: 'Get the next directive for a Ticket.',
       inputSchema: { key: z.string(), run_id: z.string().optional() },
     },
-    async (input) => textResult(await stateTools.state_get(input)),
+    async (input) => textResult(await ticketTools.state_get(input)),
   );
   server.registerTool(
     'state_advance',
@@ -94,7 +155,50 @@ async function main(): Promise<void> {
         reason: z.string().optional(),
       },
     },
-    async (input) => textResult(await stateTools.state_advance(input)),
+    async (input) => textResult(await ticketTools.state_advance(input)),
+  );
+  server.registerTool(
+    'gate_request',
+    {
+      description:
+        'Open the pending Gate for the current Stage and ask the human for its decision.',
+      inputSchema: {
+        key: z.string(),
+        reason: AskHumanReasonSchema.optional(),
+        evidence: z.string().optional(),
+        run_id: z.string().optional(),
+      },
+    },
+    async (input) => textResult(await ticketTools.gate_request(input)),
+  );
+  server.registerTool(
+    'gate_confirm',
+    {
+      description: confirmDescriptor.description,
+      inputSchema: {
+        key: z.string(),
+        gate_id: z.string(),
+        decision: GateDecisionSchema,
+        note: z.string().optional(),
+        run_id: z.string().optional(),
+      },
+      annotations: confirmDescriptor.annotations,
+    },
+    async (input) => textResult(await ticketTools.gate_confirm(input)),
+  );
+  server.registerTool(
+    'doc_scaffold',
+    {
+      description:
+        'Validate and write a Spec, Plan, Patch Plan or Correct-Course document for the active Run.',
+      inputSchema: {
+        key: z.string(),
+        run_id: z.string(),
+        kind: z.enum(['spec', 'plan', 'patch_plan', 'correct_course']),
+        value: z.unknown(),
+      },
+    },
+    async (input) => textResult(await docTools.doc_scaffold(input)),
   );
 
   const transport = new StdioServerTransport();

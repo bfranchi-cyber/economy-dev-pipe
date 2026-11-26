@@ -9,6 +9,9 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterEach, describe, expect, it } from 'vitest';
 import { commitRecord, loadRecord } from '../../src/store/record.js';
 import { makeRecord } from '../store/record-fixtures.js';
+import { writeDocument } from '../../src/workspace/documents.js';
+import { calculateConfigDigest } from '../../src/workspace/config-digest.js';
+import { putBlob } from '../../src/store/blobs.js';
 
 const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const directories: string[] = [];
@@ -19,11 +22,15 @@ async function makeHome(): Promise<string> {
   return home;
 }
 
-function makeTransport(home: string): StdioClientTransport {
+/** The server runs in `cwd` (its workspace root); the script paths are absolute so any cwd works. */
+function makeTransport(home: string, cwd: string = projectRoot): StdioClientTransport {
   return new StdioClientTransport({
     command: process.execPath,
-    args: ['node_modules/tsx/dist/cli.mjs', 'bin/mcp-server.ts'],
-    cwd: projectRoot,
+    args: [
+      join(projectRoot, 'node_modules/tsx/dist/cli.mjs'),
+      join(projectRoot, 'bin/mcp-server.ts'),
+    ],
+    cwd,
     env: { ...process.env, AGENTFLOW_HOME: home },
     stderr: 'pipe',
   });
@@ -121,6 +128,61 @@ describe('MCP skeleton', () => {
       expect(await loadRecord(home, 'agentflow', 'FAKE-1')).toMatchObject({
         ok: true,
         data: { pending: [{ kind: 'unregistered-effect', done: false }] },
+      });
+    } finally {
+      await client.close();
+    }
+  }, 20_000);
+
+  it('raises artifact_changed over stdio when an approved Spec is edited on disk', async () => {
+    const home = await makeHome();
+    const workspace = await makeHome();
+    const written = await writeDocument(
+      workspace,
+      'FAKE-1',
+      'requirements.md',
+      '# Approved Spec\n',
+    );
+    await putBlob(home, 'agentflow', 'FAKE-1', Buffer.from('# Approved Spec\n'));
+    await commitRecord(
+      home,
+      'agentflow',
+      'FAKE-1',
+      makeRecord({
+        state: { stage: 'spec', waits: [] },
+        approved_versions: { spec: written.hash },
+        config_digest: await calculateConfigDigest(workspace),
+      }),
+    );
+    await writeDocument(workspace, 'FAKE-1', 'requirements.md', '# Edited Spec\n');
+    const client = new Client({ name: 'freeze-test', version: '1.0.0' });
+    await client.connect(makeTransport(home, workspace));
+    try {
+      const result = parseToolResult(
+        await client.callTool({ name: 'state_get', arguments: { key: 'FAKE-1' } }),
+      );
+      expect(result).toMatchObject({
+        ok: true,
+        data: { type: 'open_gate', kind: 'ask_human', reason: 'artifact_changed' },
+      });
+    } finally {
+      await client.close();
+    }
+  }, 20_000);
+
+  it('registers the gate and document tools, and gate_confirm is always confirmed by the host', async () => {
+    const home = await makeHome();
+    const client = new Client({ name: 'tool-list-test', version: '1.0.0' });
+    await client.connect(makeTransport(home));
+    try {
+      const { tools } = await client.listTools();
+      const byName = new Map(tools.map((tool) => [tool.name, tool]));
+      expect([...byName.keys()]).toEqual(
+        expect.arrayContaining(['gate_request', 'gate_confirm', 'doc_scaffold']),
+      );
+      expect(byName.get('gate_confirm')?.annotations).toMatchObject({
+        destructiveHint: true,
+        readOnlyHint: false,
       });
     } finally {
       await client.close();

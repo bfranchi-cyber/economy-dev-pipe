@@ -49,14 +49,15 @@ export function makeState(row: GraphRow): State {
           },
         }
       : {}),
-    ...(row.id === 'G-52' || row.id === 'G-53' || row.id === 'G-54'
-      ? { pending_action: row.id === 'G-52' ? 'stop' : row.id === 'G-53' ? 'skip' : 'restart' }
+    ...(row.id === 'G-53' || row.id === 'G-54' || row.id === 'G-55'
+      ? { pending_action: row.id === 'G-53' ? 'stop' : row.id === 'G-54' ? 'skip' : 'restart' }
       : {}),
-    ...(row.id === 'G-55' ? { previous_stage: 'spec', pending_action: 'stop' } : {}),
+    ...(row.id === 'G-56' ? { previous_stage: 'spec', pending_action: 'stop' } : {}),
     ...(row.id === 'G-45' ? { previous_stage: 'implement:green' } : {}),
     ...(row.id === 'G-42' ? { spec_or_plan: 'spec' } : {}),
+    ...(row.id === 'G-49' ? { reopen_stage: 'spec', waits: ['ask_human'] } : {}),
     ...(row.id === 'G-36' ? { head: 'new-head', validated_head: 'old-head' } : {}),
-    ...(row.id === 'G-51' ? { pending_action: 'restart', previous_stage: 'stopped' } : {}),
+    ...(row.id === 'G-52' ? { pending_action: 'restart', previous_stage: 'stopped' } : {}),
   });
 }
 
@@ -71,6 +72,8 @@ export function makeEvent(row: GraphRow): Event {
     case 'run_report':
       return { type: 'run_report', run_id: 'R-active', status: row.status ?? 0 };
     case 'gate_decision': {
+      if (row.id === 'G-49')
+        return { type: 'gate_decision', gate: { kind: 'ask_human', decision: 'reopen_gate' } };
       const stage = sourceStage(row);
       const kind = Object.entries(DEFAULT_GRAPH.gates).find(
         ([, gate]) => gate?.stage === stage,

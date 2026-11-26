@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ZodError } from 'zod';
 import {
   AskHumanReasonSchema,
   CountersSchema,
@@ -7,7 +8,12 @@ import {
   EventSchema,
   GateDecisionSchema,
   GateKindSchema,
+  GateRecordSchema,
   GateSchema,
+  PlanSchema,
+  PatchPlanSchema,
+  CorrectCourseSchema,
+  SpecSchema,
   GoalPhaseSchema,
   GoalStatusSchema,
   RunSchema,
@@ -15,6 +21,7 @@ import {
   StageSchema,
   StateSchema,
   StatusCodeSchema,
+  TicketSnapshotSchema,
   ToolEnvelopeSchema,
   WaitReasonSchema,
   fail,
@@ -78,6 +85,98 @@ const validEffects = [
 ];
 
 describe('engine schemas', () => {
+  it('validates a Gate Record and rejects invalid IDs, digests, decisions, timestamps and keys', () => {
+    const record = {
+      id: 'GR-1',
+      kind: 'spec',
+      decision: 'approve',
+      channel: 'elicitation',
+      channel_ref: 'prompt-1',
+      timestamp: '2026-11-17T12:00:00.000Z',
+      shown_digest: 'a'.repeat(64),
+      subject_digest: 'b'.repeat(64),
+      note: 'Approved after review.',
+    };
+
+    expect(GateRecordSchema.parse(record)).toEqual(record);
+    expect(() => GateRecordSchema.parse({ ...record, unexpected: true })).toThrow();
+    expect(() => GateRecordSchema.parse({ ...record, decision: 'continue' })).toThrow();
+    expect(() => GateRecordSchema.parse({ ...record, id: 'GR-x' })).toThrow();
+    expect(() => GateRecordSchema.parse({ ...record, shown_digest: 'A'.repeat(64) })).toThrow();
+    expect(() => GateRecordSchema.parse({ ...record, timestamp: 'yesterday' })).toThrow();
+  });
+
+  it('validates strict Spec, Plan, Patch Plan and Correct-Course documents', () => {
+    const acceptanceCriterion = {
+      id: 'AC-1',
+      given: 'A registered user',
+      when: 'They sign in',
+      then: 'They reach their dashboard',
+      source: ['description'],
+    };
+    const spec = { acs: [acceptanceCriterion], out_of_scope: [] };
+    const scenario = {
+      id: 'S1.1.1',
+      tag: 'new',
+      given: 'A registered user',
+      when: 'They sign in',
+      then: 'The dashboard loads',
+      assertion: 'The response contains the dashboard view',
+    };
+    const item = { id: '1', description: 'Sign-in journey', scenarios: [scenario] };
+    const goal = {
+      id: 'G1',
+      acs: ['AC-1'],
+      depends_on: [],
+      parallel_group: 'auth',
+      files: ['src/auth/**'],
+      items: [item],
+      status: 'pending',
+    };
+    const plan = { goals: [goal] };
+    const patchPlan = {
+      add: { goals: [goal], items: [], scenarios: [] },
+      change: { goals: [], items: [], scenarios: [] },
+    };
+    const correctCourse = {
+      affected: ['AC-1'],
+      evidence: 'CI failure',
+      change: 'Update auth flow',
+    };
+
+    expect(SpecSchema.parse(spec)).toEqual(spec);
+    expect(PlanSchema.parse(plan)).toEqual(plan);
+    expect(PatchPlanSchema.parse(patchPlan)).toEqual(patchPlan);
+    expect(CorrectCourseSchema.parse(correctCourse)).toEqual(correctCourse);
+    expect(() =>
+      SpecSchema.parse({ acs: [{ ...acceptanceCriterion, when: undefined }] }),
+    ).toThrow();
+    expect(() => SpecSchema.parse({ acs: [{ ...acceptanceCriterion, source: [] }] })).toThrow();
+    expect(() =>
+      SpecSchema.parse({ acs: [{ ...acceptanceCriterion, source: ['description', 'user'] }] }),
+    ).toThrow();
+    expect(() =>
+      SpecSchema.parse({ acs: [{ ...acceptanceCriterion, source: 'internal' }] }),
+    ).toThrow();
+    expect(() => SpecSchema.parse({ acs: [acceptanceCriterion, acceptanceCriterion] })).toThrow();
+    expect(() => PlanSchema.parse({ goals: [{ ...goal, acs: [] }] })).toThrow();
+    expect(() => PlanSchema.parse({ goals: [goal, goal] })).toThrow();
+    expect(() =>
+      PlanSchema.parse({
+        goals: [{ ...goal, items: [{ ...item, scenarios: [{ ...scenario, id: 'S1.1' }] }] }],
+      }),
+    ).toThrow();
+    expect(() =>
+      PlanSchema.parse({
+        goals: [{ ...goal, items: [{ ...item, scenarios: [{ ...scenario, assertion: '' }] }] }],
+      }),
+    ).toThrow();
+    expect(() =>
+      PlanSchema.parse({ goals: [{ ...goal, items: [{ ...item, scenarios: [] }] }] }),
+    ).toThrow();
+    expect(() => PlanSchema.parse({ goals: [goal], unexpected: true })).toThrow();
+  });
+
   it('accepts the complete FR-4 Stage and Goal Phase sets only', () => {
     const stages = [
       'start',
@@ -155,6 +254,10 @@ describe('engine schemas', () => {
     }
     expect(() => GateSchema.parse({ kind: 'push', decision: 'edit' })).toThrow();
     expect(() => GateSchema.parse({ kind: 'confirm_action', decision: 'continue' })).toThrow();
+    expect(GateSchema.parse({ kind: 'ask_human', decision: 'reopen_gate' })).toEqual({
+      kind: 'ask_human',
+      decision: 'reopen_gate',
+    });
     expect(() => GateSchema.parse({ kind: 'unknown', decision: 'approve' })).toThrow();
     expect(() => GateSchema.parse({ kind: 'spec', decision: 'approve', extra: true })).toThrow();
   });
@@ -182,6 +285,8 @@ describe('engine schemas', () => {
 
   it('accepts each ErrorCode and rejects unregistered codes', () => {
     const codes = [
+      'E_NO_CHANNEL',
+      'E_DOC_INVALID',
       'E_NOT_AUTHORIZED',
       'E_STALE_RUN',
       'E_INVALID_TRANSITION',
@@ -211,6 +316,10 @@ describe('engine schemas', () => {
 
   it('validates State with its Wave, Goal, Goal Phase cursor and strict nested keys', () => {
     expect(StateSchema.parse(state)).toEqual(state);
+    expect(StateSchema.parse({ ...state, reopen_stage: 'spec' })).toMatchObject({
+      reopen_stage: 'spec',
+    });
+    expect(() => StateSchema.parse({ ...state, reopen_stage: 'start' })).toThrow();
     expect(() => StateSchema.parse({ ...state, surprise: true })).toThrow();
     expect(() =>
       StateSchema.parse({
@@ -293,7 +402,24 @@ describe('engine schemas', () => {
       snapshots: {},
     };
 
-    expect(RecordSchema.parse(record)).toEqual(record);
+    expect(RecordSchema.parse(record)).toMatchObject({ ...record, pending_gates: [] });
+    expect(
+      RecordSchema.parse({
+        ...record,
+        pending_gates: [
+          { id: 'G-1', kind: 'spec', subject: 'requirements.md', channel: 'elicitation' },
+          {
+            id: 'G-2',
+            kind: 'ask_human',
+            subject: 'requirements.md',
+            reason: 'artifact_changed',
+            channel: 'tool_confirmation',
+          },
+        ],
+      }).pending_gates,
+    ).toHaveLength(2);
+    expect(() => RecordSchema.parse({ ...record, gate_records: [{ id: 'GR-x' }] })).toThrow();
+    expect(() => RecordSchema.parse({ ...record, pending_gates: [{ id: 'G-1' }] })).toThrow();
     expect(() => RecordSchema.parse({ ...record, surprise: true })).toThrow();
     expect(() => {
       const missingBootId = { ...record } as Record<string, unknown>;
@@ -321,5 +447,50 @@ describe('engine schemas', () => {
         },
       }),
     ).toThrow();
+  });
+});
+
+describe('intake schemas', () => {
+  const ticketSnapshot = {
+    key: 'PROJ-123',
+    summary: 'Add login',
+    description: 'Users sign in with email.',
+    comments: [{ id: '10001', author: 'Ada', text: 'Looks good.' }],
+    links: [{ key: 'PROJ-99', type: 'blocks', direction: 'outward' }],
+    attachments: [{ id: '20001', filename: 'mock.png', mime_type: 'image/png', size: 2048 }],
+    linked_issues: [{ key: 'PROJ-99', summary: 'Session store', description: 'Short sessions.' }],
+    external_urls: ['https://example.com/spec'],
+  };
+
+  it('adds the intake error codes E_CONFIG_INVALID, E_CREDENTIALS_MISSING and E_REMOTE_FAILED', () => {
+    const codes = ['E_CONFIG_INVALID', 'E_CREDENTIALS_MISSING', 'E_REMOTE_FAILED'];
+
+    expect(codes.map((code) => ErrorCodeSchema.parse(code))).toEqual(codes);
+  });
+
+  it('accepts a complete Ticket snapshot as written to ticket.json', () => {
+    expect(TicketSnapshotSchema.parse(ticketSnapshot)).toEqual(ticketSnapshot);
+    expect(
+      TicketSnapshotSchema.parse({ ...ticketSnapshot, description: '', comments: [] }),
+    ).toMatchObject({ description: '', comments: [] });
+  });
+
+  it('rejects a Ticket snapshot with an unknown key', () => {
+    expect(() => TicketSnapshotSchema.parse({ ...ticketSnapshot, token: 'x' })).toThrow(ZodError);
+  });
+
+  it('rejects a Ticket snapshot without a summary', () => {
+    expect(() => TicketSnapshotSchema.parse({ ...ticketSnapshot, summary: undefined })).toThrow(
+      ZodError,
+    );
+  });
+
+  it('rejects a comment without an id', () => {
+    expect(() =>
+      TicketSnapshotSchema.parse({
+        ...ticketSnapshot,
+        comments: [{ author: 'Ada', text: 'No id here.' }],
+      }),
+    ).toThrow(ZodError);
   });
 });

@@ -56,6 +56,7 @@ The order is a valid topological order of the dependency graph in `unit-of-work-
 - **Definition of Done:** `start-ticket` with the JQL listing, Ticket snapshot, Feature Branch, temp-index Snapshots, attribution, `commit_prepare`.
 - **Confidence hypothesis:** Snapshots never disturb the real git index and git uses the developer's own identity and credentials on Windows.
 - **Expected demo:** list In Execution Tickets, start one, make a Run's change and see it committed alone.
+- **Carried from B4 (decision for the B5 agent):** B4 builds the `confirm_action` Gate (graph rows G-53 to G-56, decisions `approve` and `reject`, driven by the State's `pending_action`) but not the tools that open it. B5 builds the three Conductor-only tools `stop_ticket`, `skip_ticket` and `start_ticket --restart`. Each must open a `confirm_action` Gate through B4's gate functions before it acts and act only on `approve` (FR-46, AD-7); none may build a Gate Record itself (only `gates/` does) and no Persona may hold them (FR-40). `skip` on a never-started Ticket writes a minimal `skipped` record so the Ticket is never listed again. They are refused when called with a Run id. B4's `code-summary.md` lists the exact gate functions to call.
 
 ## B6: u6-runs-checks
 

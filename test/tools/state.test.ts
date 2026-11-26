@@ -6,6 +6,9 @@ import { createStateTools } from '../../src/tools/state.js';
 import { FAKE_TICKET_KEY } from '../../src/tools/fake-ticket.js';
 import { commitRecord, loadRecord } from '../../src/store/record.js';
 import { makeRecord } from '../store/record-fixtures.js';
+import { writeDocument } from '../../src/workspace/documents.js';
+import { calculateConfigDigest } from '../../src/workspace/config-digest.js';
+import { putBlob } from '../../src/store/blobs.js';
 
 const directories: string[] = [];
 
@@ -234,5 +237,207 @@ describe('state tools', () => {
     const replay = await tools.state_advance(input);
 
     expect(replay).toEqual(first);
+  });
+});
+
+describe('attribution is off without a repository', () => {
+  it('serves FAKE-1 and records no Snapshot when no git repository is configured', async () => {
+    const home = await createHome();
+    const tools = createStateTools({ home, repoId: 'repo-a', bootId: 'boot-a', ids: () => 'R-1' });
+
+    expect(await tools.state_get({ key: FAKE_TICKET_KEY })).toMatchObject({
+      ok: true,
+      data: { type: 'run_persona', run: { id: 'R-1' } },
+    });
+    expect(await loadRecord(home, 'repo-a', FAKE_TICKET_KEY)).toMatchObject({
+      ok: true,
+      data: { snapshots: {} },
+    });
+  });
+});
+
+describe('freeze checks in the state tools', () => {
+  const APPROVED_SPEC = '# Approved Spec\n';
+  const REPO = 'repo-a';
+
+  async function writeConfig(root: string, contents: string): Promise<void> {
+    await mkdir(join(root, '.agentflow'), { recursive: true });
+    await writeFile(join(root, '.agentflow', 'config.yml'), contents, 'utf8');
+  }
+
+  /** A workspace whose Ticket already holds one Approved Version and a matching config digest. */
+  async function frozenTools(
+    options: {
+      stage?: 'start' | 'spec' | 'plan' | 'correct_course';
+      artifact?: string;
+      document?: string;
+      run?: boolean;
+      config?: string;
+    } = {},
+  ) {
+    const root = await createHome();
+    const home = join(root, 'home');
+    if (options.config !== undefined) await writeConfig(root, options.config);
+    const artifact = options.artifact ?? 'spec';
+    const written = await writeDocument(
+      root,
+      FAKE_TICKET_KEY,
+      options.document ?? 'requirements.md',
+      APPROVED_SPEC,
+    );
+    // The Approved Version's blob must exist: loadRecord validates every approved hash against it.
+    await putBlob(home, REPO, FAKE_TICKET_KEY, Buffer.from(APPROVED_SPEC));
+    const stage = options.stage ?? 'spec';
+    await commitRecord(
+      home,
+      REPO,
+      FAKE_TICKET_KEY,
+      makeRecord({
+        boot_id: 'boot-a',
+        state: {
+          stage,
+          waits: [],
+          ...(options.run ? { run: { id: 'R-1', stage, persona: 'spec-writer' } } : {}),
+        },
+        approved_versions: { [artifact]: written.hash },
+        config_digest: await calculateConfigDigest(root),
+      }),
+    );
+    const tools = createStateTools({
+      home,
+      repoId: REPO,
+      bootId: 'boot-a',
+      workspaceRoot: root,
+      ids: () => 'R-1',
+    });
+    return { root, home, tools };
+  }
+
+  it('advances an unchanged approved artifact as before', async () => {
+    const { tools } = await frozenTools({ stage: 'start' });
+    const directive = await tools.state_get({ key: FAKE_TICKET_KEY });
+    if (!directive.ok || directive.data.type !== 'run_persona') throw new Error('Expected a Run');
+
+    const advanced = await tools.state_advance({
+      key: FAKE_TICKET_KEY,
+      run: directive.data.run,
+      status: 0,
+    });
+
+    expect(advanced).toMatchObject({ ok: true, data: { state: { stage: 'spec' } } });
+  });
+
+  it('an edited approved Spec returns the artifact_changed Ask Human and advances nothing', async () => {
+    const { root, home, tools } = await frozenTools();
+    await writeDocument(root, FAKE_TICKET_KEY, 'requirements.md', '# Edited Spec\n');
+
+    const directive = await tools.state_get({ key: FAKE_TICKET_KEY });
+    const record = await loadRecord(home, REPO, FAKE_TICKET_KEY);
+
+    expect(directive).toMatchObject({
+      ok: true,
+      data: { type: 'open_gate', kind: 'ask_human', reason: 'artifact_changed' },
+    });
+    expect(record).toMatchObject({
+      ok: true,
+      data: {
+        state: {
+          stage: 'ask_human',
+          previous_stage: 'spec',
+          reopen_stage: 'spec',
+          waits: ['ask_human'],
+        },
+      },
+    });
+  });
+
+  it.each([
+    ['plan', 'plan.md', 'plan', 'plan'],
+    ['patch-1', 'patch-1.md', 'plan', 'plan'],
+    ['correct-course-1', 'correct-course-1.md', 'correct_course', 'correct_course'],
+  ] as const)(
+    'an edited approved %s sets reopen_stage %s',
+    async (artifact, document, stage, reopenStage) => {
+      const { root, home, tools } = await frozenTools({ artifact, document, stage });
+      await writeDocument(root, FAKE_TICKET_KEY, document, 'edited\n');
+
+      const directive = await tools.state_get({ key: FAKE_TICKET_KEY });
+      const record = await loadRecord(home, REPO, FAKE_TICKET_KEY);
+
+      expect(directive).toMatchObject({
+        ok: true,
+        data: { type: 'open_gate', kind: 'ask_human', reason: 'artifact_changed' },
+      });
+      expect(record).toMatchObject({ ok: true, data: { state: { reopen_stage: reopenStage } } });
+    },
+  );
+
+  it('state_advance applies no Run report over an edited approved Spec and raises artifact_changed', async () => {
+    const { root, home, tools } = await frozenTools({ run: true });
+    await writeDocument(root, FAKE_TICKET_KEY, 'requirements.md', '# Edited Spec\n');
+
+    const result = await tools.state_advance({
+      key: FAKE_TICKET_KEY,
+      run: { id: 'R-1', stage: 'spec', persona: 'spec-writer' },
+      status: 0,
+    });
+    const record = await loadRecord(home, REPO, FAKE_TICKET_KEY);
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'E_INVALID_TRANSITION' } });
+    expect(record).toMatchObject({
+      ok: true,
+      data: { state: { stage: 'ask_human', reopen_stage: 'spec' } },
+    });
+  });
+
+  it('a changed configuration file raises config_changed and sets no reopen_stage', async () => {
+    const { root, home, tools } = await frozenTools({ config: 'name: before\n' });
+    await writeConfig(root, 'name: after\n');
+
+    const directive = await tools.state_get({ key: FAKE_TICKET_KEY });
+    const record = await loadRecord(home, REPO, FAKE_TICKET_KEY);
+
+    expect(directive).toMatchObject({
+      ok: true,
+      data: { type: 'open_gate', kind: 'ask_human', reason: 'config_changed' },
+    });
+    if (!record.ok) throw new Error('Expected a valid record');
+    expect(record.data.state.stage).toBe('ask_human');
+    expect(record.data.state.reopen_stage).toBeUndefined();
+  });
+
+  it('a changed configuration does not block a Ticket with no Approved Versions', async () => {
+    const root = await createHome();
+    const home = join(root, 'home');
+    await writeConfig(root, 'name: before\n');
+    await commitRecord(
+      home,
+      REPO,
+      FAKE_TICKET_KEY,
+      makeRecord({
+        boot_id: 'boot-a',
+        state: { stage: 'spec', waits: [] },
+        config_digest: await calculateConfigDigest(root),
+      }),
+    );
+    await writeConfig(root, 'name: after\n');
+    const tools = createStateTools({ home, repoId: REPO, bootId: 'boot-a', workspaceRoot: root });
+
+    expect(await tools.state_get({ key: FAKE_TICKET_KEY })).toMatchObject({
+      ok: true,
+      data: { type: 'open_gate', kind: 'spec' },
+    });
+  });
+
+  it('repeats the pending artifact_changed Ask Human without raising a second one', async () => {
+    const { root, home, tools } = await frozenTools();
+    await writeDocument(root, FAKE_TICKET_KEY, 'requirements.md', '# Edited Spec\n');
+
+    const first = await tools.state_get({ key: FAKE_TICKET_KEY });
+    const second = await tools.state_get({ key: FAKE_TICKET_KEY });
+    const record = await loadRecord(home, REPO, FAKE_TICKET_KEY);
+
+    expect(second).toEqual(first);
+    expect(record).toMatchObject({ ok: true, data: { memlog_entries: 1 } });
   });
 });

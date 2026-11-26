@@ -74,3 +74,6 @@
 
 <!-- Project-specific corrections from human feedback. -->
 <!-- Format: NEVER/ALWAYS [behavior] (learned [date]) -->
+- ALWAYS dispatch Code Generation to the developer agent one plan batch at a time, never the whole plan at once, and read each batch's report before starting the next. (learned 2026-11-19) <!-- cid:261113-agentflow-mvp:code-generation:77bdae5a3dadb39e099961f2c731214ff445613ae532c6dece378ceffa1fb3c4 -->
+- ALWAYS run the stage reviewer on Sonnet (4.5 or 5.5). (learned 2026-11-19) <!-- cid:261113-agentflow-mvp:code-generation:e25748e380cba587f116aee9a2bff1cc5283778eb9a2be2d59915bc759952615 -->
+- ALWAYS run the full checks (typecheck, lint, format check, full test suite) only once the whole Bolt is implemented, not between batches. (learned 2026-11-19) <!-- cid:261113-agentflow-mvp:code-generation:24d86867b248e214c6b1b74ebcc3c82acbdf414d8572d6d8353e8e034d0d502d -->

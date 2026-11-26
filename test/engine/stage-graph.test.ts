@@ -5,6 +5,7 @@ import {
   type GraphRow,
   type StageGraph,
 } from '../../src/engine/stage-graph.js';
+import { required } from '../support/required.js';
 
 const catalog: ReadonlyArray<{
   id: string;
@@ -379,6 +380,14 @@ const catalog: ReadonlyArray<{
   },
   {
     id: 'G-49',
+    from: 'ask_human',
+    event: 'gate_decision',
+    condition: 'reopen_gate',
+    to: 'reopen_gate',
+    owner: 'gate',
+  },
+  {
+    id: 'G-50',
     from: 'non_terminal_stages',
     event: 'stop_ticket',
     condition: 'ticket_key',
@@ -386,7 +395,7 @@ const catalog: ReadonlyArray<{
     owner: 'tool',
   },
   {
-    id: 'G-50',
+    id: 'G-51',
     from: 'no_intent_record',
     event: 'skip_ticket',
     condition: 'ticket_key',
@@ -394,7 +403,7 @@ const catalog: ReadonlyArray<{
     owner: 'tool',
   },
   {
-    id: 'G-51',
+    id: 'G-52',
     from: 'stopped',
     event: 'start_ticket',
     condition: 'restart',
@@ -402,7 +411,7 @@ const catalog: ReadonlyArray<{
     owner: 'tool',
   },
   {
-    id: 'G-52',
+    id: 'G-53',
     from: 'confirm_action',
     event: 'gate_decision',
     condition: 'approve_stop',
@@ -410,7 +419,7 @@ const catalog: ReadonlyArray<{
     owner: 'gate',
   },
   {
-    id: 'G-53',
+    id: 'G-54',
     from: 'confirm_action',
     event: 'gate_decision',
     condition: 'approve_skip',
@@ -418,7 +427,7 @@ const catalog: ReadonlyArray<{
     owner: 'gate',
   },
   {
-    id: 'G-54',
+    id: 'G-55',
     from: 'confirm_action',
     event: 'gate_decision',
     condition: 'approve_restart',
@@ -426,7 +435,7 @@ const catalog: ReadonlyArray<{
     owner: 'gate',
   },
   {
-    id: 'G-55',
+    id: 'G-56',
     from: 'confirm_action',
     event: 'gate_decision',
     condition: 'reject',
@@ -448,6 +457,27 @@ function withRows(rows: GraphRow[]): StageGraph {
 describe('stage graph', () => {
   it.each(catalog)('$id matches its FR-4 row', ({ id, from, event, condition, to, owner }) => {
     expect(row(id)).toMatchObject({ from, event, condition, to, owner });
+  });
+
+  it('G-49 reopens the gate for the edited approved artifact', () => {
+    expect(row('G-49')).toMatchObject({
+      from: 'ask_human',
+      event: 'gate_decision',
+      condition: 'reopen_gate',
+      to: 'reopen_gate',
+      owner: 'gate',
+      decision: 'reopen_gate',
+    });
+    expect(() => validateGraph(DEFAULT_GRAPH)).not.toThrow();
+    const askHuman = required(DEFAULT_GRAPH.gates.ask_human, 'the ask_human Gate');
+    const invalidGraph: StageGraph = {
+      ...DEFAULT_GRAPH,
+      gates: {
+        ...DEFAULT_GRAPH.gates,
+        ask_human: { ...askHuman, decisions: [...askHuman.decisions, 'reject'] },
+      },
+    };
+    expect(() => validateGraph(invalidGraph)).toThrow(/outgoing edge/i);
   });
 
   it('validates the default graph at load time', () => {

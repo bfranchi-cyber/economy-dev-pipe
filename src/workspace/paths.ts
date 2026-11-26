@@ -62,3 +62,56 @@ export function getRepoPaths(home: string, repoId: string, ticketKey: string): R
     temporaryBlob: (token) => joinPath(blobs, `.blob-${token}.tmp`),
   };
 }
+
+const ARCHIVE_MARK = '.archived-';
+/** The key part is the same pattern as `TicketKeySchema` in `engine/schemas.ts`. */
+const TICKET_FOLDER_PATTERN = /^([A-Z][A-Z0-9_]+-\d+)(?:\.archived-.+)?$/;
+
+/** The folder holding every Ticket record of one repository, `<home>/<repo-id>`. */
+export function repoFolder(home: string, repoId: string): string {
+  assertRepoSegments(home, repoId);
+  return joinerFor(home)(home, repoId);
+}
+
+/**
+ * The folder a restart renames an old Ticket folder to: `<KEY>.archived-<timestamp>`, with `:` and `.`
+ * in the timestamp made `-`, and a `-<copy>` suffix from the second archive in the same instant.
+ */
+export function archivedTicketDirectory(
+  home: string,
+  repoId: string,
+  ticketKey: string,
+  timestamp: string,
+  copy = 1,
+): string {
+  assertRepoSegments(home, repoId);
+  assertSegment('Ticket key', ticketKey);
+  const stamp = timestamp.replace(/[:.]/g, '-');
+  assertSegment('Archive timestamp', stamp);
+  const suffix = copy > 1 ? `-${copy}` : '';
+  return joinerFor(home)(repoFolder(home, repoId), `${ticketKey}${ARCHIVE_MARK}${stamp}${suffix}`);
+}
+
+/** The Ticket key a folder in the repo folder belongs to, active (`KEY`) or archived; undefined otherwise. */
+export function ticketKeyOfFolder(name: string): string | undefined {
+  return TICKET_FOLDER_PATTERN.exec(name)?.[1];
+}
+
+export interface TicketWorkspacePaths {
+  ticketDirectory: string;
+  document(name: string): string;
+  temporaryDocument(token: string): string;
+}
+
+/** Paths for server-owned artifacts inside `<root>/.agentflow/tickets/<KEY>/`. */
+export function ticketWorkspacePaths(root: string, ticketKey: string): TicketWorkspacePaths {
+  if (!root.trim()) throw new Error('Workspace root is required to build Ticket Workspace paths.');
+  assertSegment('Ticket key', ticketKey);
+  const joinPath = joinerFor(root);
+  const ticketDirectory = joinPath(root, '.agentflow', 'tickets', ticketKey);
+  return {
+    ticketDirectory,
+    document: (name) => joinPath(ticketDirectory, name),
+    temporaryDocument: (token) => joinPath(ticketDirectory, `.document-${token}.tmp`),
+  };
+}

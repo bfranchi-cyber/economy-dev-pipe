@@ -62,7 +62,7 @@ const decisionsByGate = {
   correct_course: ['approve', 'edit', 'reject'],
   escalation: ['approve', 'edit', 'reject'],
   push: ['approve', 'edit_walkthrough', 'edit_rework', 'reject'],
-  ask_human: ['continue', 'escalate', 'edit_plan', 'stop'],
+  ask_human: ['continue', 'escalate', 'edit_plan', 'stop', 'reopen_gate'],
   confirm_action: ['approve', 'reject'],
 } as const satisfies { [K in GateKind]: readonly string[] };
 
@@ -104,6 +104,8 @@ export const AskHumanReasonSchema = z.enum([
 export type AskHumanReason = z.infer<typeof AskHumanReasonSchema>;
 
 export const ErrorCodeSchema = z.enum([
+  'E_NO_CHANNEL',
+  'E_DOC_INVALID',
   'E_NOT_AUTHORIZED',
   'E_STALE_RUN',
   'E_INVALID_TRANSITION',
@@ -112,6 +114,13 @@ export const ErrorCodeSchema = z.enum([
   'E_UNKNOWN_STAGE',
   'E_GRAPH_INVALID',
   'E_BAD_INPUT',
+  'E_GIT_FAILED',
+  'E_TREE_DIRTY',
+  'E_PROTECTED_BRANCH',
+  'E_CONFIG_INVALID',
+  'E_CREDENTIALS_MISSING',
+  'E_REMOTE_FAILED',
+  'E_TICKET_ACTIVE',
 ]);
 export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
 
@@ -138,6 +147,165 @@ export const CountersSchema = z
 export type Counters = z.infer<typeof CountersSchema>;
 
 const IsoTimestampSchema = z.string().datetime({ offset: true });
+const IdPattern = {
+  acceptanceCriterion: /^AC-\d+$/,
+  goal: /^G\d+$/,
+  item: /^\d+$/,
+  scenario: /^S\d+\.\d+\.\d+$/,
+  gateRecord: /^GR-\d+$/,
+} as const;
+const GivenWhenThenSchema = z.object({
+  given: z.string().min(1),
+  when: z.string().min(1),
+  then: z.string().min(1),
+});
+const SourceTagSchema = z
+  .string()
+  .regex(
+    /^(?:description|comment:[A-Za-z0-9_-]+|link:[A-Z][A-Z0-9_]+-\d+|assumption|assumption_accepted|user)$/,
+  );
+const StrictGivenWhenThenSchema = GivenWhenThenSchema.strict();
+const AcceptanceCriterionSchema = StrictGivenWhenThenSchema.extend({
+  id: z.string().regex(IdPattern.acceptanceCriterion),
+  source: z.array(SourceTagSchema).length(1),
+}).strict();
+const ScenarioIdSchema = z.string().regex(IdPattern.scenario);
+const ScenarioSchema = StrictGivenWhenThenSchema.extend({
+  id: ScenarioIdSchema,
+  tag: z.enum(['new', 'change', 'existing']),
+  assertion: z.string().min(1),
+}).strict();
+
+export const SpecSchema = z
+  .object({
+    acs: z.array(AcceptanceCriterionSchema),
+    out_of_scope: z.array(z.string()),
+  })
+  .strict()
+  .superRefine(({ acs }, context) => {
+    const ids = acs.map(({ id }) => id);
+    if (new Set(ids).size !== ids.length) {
+      context.addIssue({
+        code: 'custom',
+        path: ['acs'],
+        message: 'Acceptance Criterion IDs must be unique.',
+      });
+    }
+  });
+export type Spec = z.infer<typeof SpecSchema>;
+
+export const ChecklistItemSchema = z
+  .object({
+    id: z.string().regex(IdPattern.item),
+    description: z.string().min(1),
+    scenarios: z.array(ScenarioSchema).min(1),
+  })
+  .strict();
+export type ChecklistItem = z.infer<typeof ChecklistItemSchema>;
+
+export const GoalSchema = z
+  .object({
+    id: z.string().regex(IdPattern.goal),
+    acs: z.array(z.string().regex(IdPattern.acceptanceCriterion)).min(1),
+    depends_on: z.array(z.string().regex(IdPattern.goal)),
+    parallel_group: z.string().min(1),
+    files: z.array(z.string().min(1)),
+    items: z.array(ChecklistItemSchema),
+    status: z.enum(['pending', 'in_progress', 'done']),
+  })
+  .strict();
+export type Goal = z.infer<typeof GoalSchema>;
+
+export const PlanSchema = z
+  .object({ goals: z.array(GoalSchema) })
+  .strict()
+  .superRefine(({ goals }, context) => {
+    const goalIds = goals.map(({ id }) => id);
+    if (new Set(goalIds).size !== goalIds.length) {
+      context.addIssue({ code: 'custom', path: ['goals'], message: 'Goal IDs must be unique.' });
+    }
+    const itemIds = goals.flatMap(({ id, items }) => items.map((item) => `${id}.${item.id}`));
+    if (new Set(itemIds).size !== itemIds.length) {
+      context.addIssue({
+        code: 'custom',
+        path: ['goals'],
+        message: 'Checklist Item IDs must be unique per Goal.',
+      });
+    }
+    const scenarioIds = goals.flatMap(({ id, items }) =>
+      items.flatMap(({ id: itemId, scenarios }) =>
+        scenarios.map(({ id: scenarioId }) => ({
+          id: scenarioId,
+          prefix: `S${id.slice(1)}.${itemId}.`,
+        })),
+      ),
+    );
+    const seen = new Set<string>();
+    for (const scenario of scenarioIds) {
+      if (!scenario.id.startsWith(scenario.prefix)) {
+        context.addIssue({
+          code: 'custom',
+          path: ['goals'],
+          message: `Scenario ${scenario.id} does not match its Goal and Checklist Item.`,
+        });
+      }
+      if (seen.has(scenario.id)) {
+        context.addIssue({
+          code: 'custom',
+          path: ['goals'],
+          message: `Scenario ID ${scenario.id} must be unique.`,
+        });
+      }
+      seen.add(scenario.id);
+    }
+  });
+export type Plan = z.infer<typeof PlanSchema>;
+
+const GoalChangeSchema = z
+  .object({
+    id: z.string().regex(IdPattern.goal),
+    acs: z.array(z.string().regex(IdPattern.acceptanceCriterion)).min(1).optional(),
+    depends_on: z.array(z.string().regex(IdPattern.goal)).optional(),
+    parallel_group: z.string().min(1).optional(),
+    files: z.array(z.string().min(1)).optional(),
+    status: z.enum(['pending', 'in_progress', 'done']).optional(),
+  })
+  .strict();
+const ChecklistItemChangeSchema = z
+  .object({
+    id: z.string().regex(IdPattern.item),
+    description: z.string().min(1).optional(),
+    scenarios: z.array(ScenarioSchema).min(1).optional(),
+  })
+  .strict();
+export const PatchPlanSchema = z
+  .object({
+    add: z
+      .object({
+        goals: z.array(GoalSchema),
+        items: z.array(ChecklistItemSchema),
+        scenarios: z.array(ScenarioSchema),
+      })
+      .strict(),
+    change: z
+      .object({
+        goals: z.array(GoalChangeSchema),
+        items: z.array(ChecklistItemChangeSchema),
+        scenarios: z.array(ScenarioSchema),
+      })
+      .strict(),
+  })
+  .strict();
+export type PatchPlan = z.infer<typeof PatchPlanSchema>;
+
+export const CorrectCourseSchema = z
+  .object({
+    affected: z.array(z.string().regex(/^(?:AC-\d+|G\d+)$/)).min(1),
+    evidence: z.string().min(1),
+    change: z.string().min(1),
+  })
+  .strict();
+export type CorrectCourse = z.infer<typeof CorrectCourseSchema>;
 
 export const RunSchema = z
   .object({
@@ -274,11 +442,50 @@ export const StateSchema = z
       .strict()
       .optional(),
     spec_or_plan: z.enum(['spec', 'plan']).optional(),
+    reopen_stage: z.enum(['spec', 'plan', 'correct_course']).optional(),
+    stopped_reason: z.string().min(1).optional(),
   })
   .strict();
 export type State = z.infer<typeof StateSchema>;
 
 const RecordHashSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
+const GateChannelSchema = z.enum(['elicitation', 'tool_confirmation', 'cli']);
+
+export const GateRecordSchema = z
+  .object({
+    id: z.string().regex(IdPattern.gateRecord),
+    kind: GateKindSchema,
+    decision: GateDecisionSchema,
+    channel: GateChannelSchema,
+    channel_ref: z.string().min(1),
+    timestamp: IsoTimestampSchema,
+    shown_digest: z.string().regex(/^[0-9a-f]{64}$/),
+    subject_digest: z.string().regex(/^[0-9a-f]{64}$/),
+    note: z.string().optional(),
+  })
+  .strict()
+  .superRefine(({ kind, decision }, context) => {
+    if (!(decisionsByGate[kind] as readonly string[]).includes(decision)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['decision'],
+        message: `Invalid decision for ${kind}.`,
+      });
+    }
+  });
+export type GateRecord = z.infer<typeof GateRecordSchema>;
+
+export const PendingGateSchema = z
+  .object({
+    id: z.string().min(1),
+    kind: GateKindSchema,
+    subject: z.string().min(1),
+    reason: AskHumanReasonSchema.optional(),
+    channel: GateChannelSchema,
+  })
+  .strict();
+export type PendingGate = z.infer<typeof PendingGateSchema>;
 
 export const PendingEffectSchema = z
   .object({
@@ -296,6 +503,56 @@ const SnapshotSchema = z
     paths: z.array(z.string()),
   })
   .strict();
+
+/**
+ * A Jira issue key such as `PROJ-123`: a project key (an uppercase letter, then uppercase letters,
+ * digits or underscores, two characters at least), a dash and a number. `git/repo.ts` and
+ * `workspace/paths.ts` repeat this pattern because the import graph (AD-10) lets neither import
+ * from `engine/`; change all of them together.
+ */
+export const TicketKeySchema = z.string().regex(/^[A-Z][A-Z0-9_]+-\d+$/);
+
+/** One Ticket as listed by the Jira source: enough to choose it, nothing more. */
+export const TicketSummarySchema = z
+  .object({ key: TicketKeySchema, summary: z.string().min(1) })
+  .strict();
+export type TicketSummary = z.infer<typeof TicketSummarySchema>;
+
+/** The `ticket.json` Ticket snapshot written at `start_ticket` (FR-2). External URLs are listed, never fetched. */
+export const TicketSnapshotSchema = z
+  .object({
+    key: TicketKeySchema,
+    summary: z.string().min(1),
+    description: z.string(),
+    comments: z.array(
+      z.object({ id: z.string().min(1), author: z.string(), text: z.string() }).strict(),
+    ),
+    links: z.array(
+      z
+        .object({
+          key: TicketKeySchema,
+          type: z.string().min(1),
+          direction: z.enum(['inward', 'outward']),
+        })
+        .strict(),
+    ),
+    attachments: z.array(
+      z
+        .object({
+          id: z.string().min(1),
+          filename: z.string().min(1),
+          mime_type: z.string(),
+          size: z.number().int().nonnegative(),
+        })
+        .strict(),
+    ),
+    linked_issues: z.array(
+      z.object({ key: TicketKeySchema, summary: z.string(), description: z.string() }).strict(),
+    ),
+    external_urls: z.array(z.string().min(1)),
+  })
+  .strict();
+export type TicketSnapshot = z.infer<typeof TicketSnapshotSchema>;
 
 export const ToolErrorSchema = z
   .object({
@@ -329,7 +586,8 @@ export const RecordSchema = z
     memlog_entries: z.number().int().nonnegative(),
     approved_versions: z.record(z.string().min(1), RecordHashSchema),
     config_digest: RecordHashSchema,
-    gate_records: z.array(z.unknown()),
+    gate_records: z.array(GateRecordSchema),
+    pending_gates: z.array(PendingGateSchema).default([]),
     run_reports: z.record(z.string().min(1), z.unknown()),
     snapshots: z.record(z.string().min(1), SnapshotSchema),
   })
