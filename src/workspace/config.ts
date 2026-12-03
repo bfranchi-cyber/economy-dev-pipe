@@ -28,6 +28,8 @@ export interface AgentflowConfig {
   git: { base: string; protected: string[] };
   checkpoint: { n: number };
   failures: { max: number };
+  /** Review Bundle size cap in tokens, per Reviewer Tier name (FR-22); a Tier with no entry is refused. */
+  review: { bundle_tokens: Record<string, number> };
   /** Absent until configured; the tools that need it refuse with E_CONFIG_INVALID. */
   runner?: RunnerConfig;
   /** Absent until configured; the tools that need it refuse with E_CONFIG_INVALID. */
@@ -157,6 +159,14 @@ const ConfigFileSchema = z
       .optional(),
     checkpoint: z.object({ n: POSITIVE_INTEGER.optional() }).strict().optional(),
     failures: z.object({ max: POSITIVE_INTEGER.optional() }).strict().optional(),
+    review: z
+      .object({
+        bundle_tokens: z
+          .record(z.string().regex(TIER_NAME, 'must be a tier name'), POSITIVE_INTEGER)
+          .optional(),
+      })
+      .strict()
+      .optional(),
     runner: RunnerSchema.optional(),
     checks: z.array(CheckSchema).optional(),
     tiers: z
@@ -184,6 +194,8 @@ function defaultConfig(): AgentflowConfig {
     git: { base: 'main', protected: ['main', 'master', 'develop'] },
     checkpoint: { n: 3 },
     failures: { max: 20 },
+    // Placeholder until OQ-5 measures the cheap model's window; set per Tier in config.yml.
+    review: { bundle_tokens: { cheap: 8000 } },
     tiers: {},
     persona_tiers: {},
   };
@@ -210,6 +222,9 @@ function mergeLayer(base: AgentflowConfig, layer: ConfigFile): AgentflowConfig {
     git: { ...base.git, ...layer.git },
     checkpoint: { ...base.checkpoint, ...layer.checkpoint },
     failures: { ...base.failures, ...layer.failures },
+    review: {
+      bundle_tokens: { ...base.review.bundle_tokens, ...layer.review?.bundle_tokens },
+    },
     runner: layer.runner ?? base.runner,
     checks: layer.checks ?? base.checks,
     tiers: { ...base.tiers, ...layer.tiers },

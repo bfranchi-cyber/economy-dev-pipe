@@ -54,3 +54,4 @@
 ## Corrections
 
 <!-- Self-learning loop appends here. -->
+- Starting with B8, Bolts are built economically: no TDD discipline (no required red-green-refactor ordering, no CRAP/duplication/mutation quality gates), test-after only where it earns its keep. The minimal functioning solution is preferred over gold-plating. (learned 2026-12-03) <!-- cid:261113-agentflow-mvp:code-generation:6b9cd39720fd124736fd581af698b7955eb14907020ea54dbdc853aab9fd8b24 -->

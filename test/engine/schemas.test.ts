@@ -13,6 +13,11 @@ import {
   PlanSchema,
   PatchPlanSchema,
   CorrectCourseSchema,
+  EscalationResultSchema,
+  HandoffSchema,
+  ReviewBundleFactSchema,
+  ReviewerResultSchema,
+  SynthesizerResultSchema,
   SpecSchema,
   GoalPhaseSchema,
   GoalStatusSchema,
@@ -667,5 +672,323 @@ describe('intake schemas', () => {
         comments: [{ author: 'Ada', text: 'No id here.' }],
       }),
     ).toThrow(ZodError);
+  });
+});
+
+describe('B7 Batch A: Review Bundle, result, Handoff and escalation contracts', () => {
+  const reviewBundle = { run_id: 'R-10', goal: 'G1', path: 'review-bundle-1.md' };
+  const recordWithoutBatchA = {
+    state: { stage: 'validate', waits: [] },
+    boot_id: 'boot-1',
+    counters,
+    next_ids: {},
+    pending: [],
+    memlog_entries: 0,
+    approved_versions: {},
+    config_digest: 'a'.repeat(64),
+    gate_records: [],
+    run_reports: {},
+    snapshots: {},
+  };
+  const handoff = {
+    id: 'H-1',
+    run_id: 'R-20',
+    reason: 'stuck',
+    attempts: ['The Red test cannot import ./ticket.'],
+    ask: 'Decide whether ./ticket is part of the Spec.',
+    constraints: ['Do not change the Plan.'],
+    persona: 'implementer',
+    model: 'model-high-1',
+    goal: 'G1',
+    phase: 'green',
+    scenario_ids: ['S1.1.1'],
+    files: ['src/ticket.ts'],
+    counters: { attempts: 2, same_failure_runs: 1 },
+    discard_refs: ['refs/agentflow/discard/R-20'],
+    role_prompt_path: 'agentflow/prompts/implementer.md',
+  };
+
+  it('validates a Review Bundle fact, with optional shared ACs for a split bundle', () => {
+    const split = { ...reviewBundle, run_id: 'R-11', path: 'review-bundle-2.md', shares_acs: ['AC-1'] };
+
+    expect(ReviewBundleFactSchema.parse(reviewBundle)).toEqual(reviewBundle);
+    expect(ReviewBundleFactSchema.parse(split)).toEqual(split);
+    expect(() => ReviewBundleFactSchema.parse({ ...reviewBundle, goal: 'Goal1' })).toThrow(ZodError);
+    expect(() => ReviewBundleFactSchema.parse({ ...reviewBundle, shares_acs: ['AC-x'] })).toThrow(
+      ZodError,
+    );
+    expect(() => ReviewBundleFactSchema.parse({ ...reviewBundle, path: '' })).toThrow(ZodError);
+    expect(() => ReviewBundleFactSchema.parse({ ...reviewBundle, extra: true })).toThrow(ZodError);
+  });
+
+  it('files each Review Bundle under its own Run id in the record and defaults the map to empty', () => {
+    const filed = { ...recordWithoutBatchA, review_bundles: { 'R-10': reviewBundle } };
+
+    expect(RecordSchema.parse(filed).review_bundles).toEqual({ 'R-10': reviewBundle });
+    expect(RecordSchema.parse(recordWithoutBatchA).review_bundles).toEqual({});
+    expect(() => RecordSchema.parse({ ...filed, review_bundles: { 'R-99': reviewBundle } })).toThrow(
+      ZodError,
+    );
+  });
+
+  it('accepts a Reviewer result with one entry per AC and a named gap for every non-met verdict', () => {
+    const result = [
+      {
+        ac_id: 'AC-1',
+        verdict: 'met',
+        evidence: 'src/ticket.ts:12 returns the Ticket; test/ticket.test.ts:8 asserts it.',
+      },
+      {
+        ac_id: 'AC-2',
+        verdict: 'partial',
+        evidence: 'src/ticket.ts:30 handles the happy path only.',
+        gaps: ['No branch for an empty Ticket in src/ticket.ts.'],
+      },
+    ];
+
+    expect(ReviewerResultSchema.parse(result)).toEqual(result);
+  });
+
+  it('refuses a Reviewer entry that is not met but names no gap', () => {
+    expect(() =>
+      ReviewerResultSchema.parse([{ ac_id: 'AC-2', verdict: 'missing', evidence: 'src/ticket.ts' }]),
+    ).toThrow(ZodError);
+    expect(() =>
+      ReviewerResultSchema.parse([
+        { ac_id: 'AC-2', verdict: 'partial', evidence: 'src/ticket.ts', gaps: [] },
+      ]),
+    ).toThrow(ZodError);
+  });
+
+  it('refuses evidence that is the bare phrase "tests pass", in any letter case, for any verdict', () => {
+    for (const evidence of ['tests pass', 'Tests Pass', '  TESTS PASS  ']) {
+      expect(() =>
+        ReviewerResultSchema.parse([{ ac_id: 'AC-1', verdict: 'met', evidence }]),
+      ).toThrow(ZodError);
+    }
+  });
+
+  it('refuses an empty Reviewer result and a verdict outside met, partial and missing', () => {
+    expect(() => ReviewerResultSchema.parse([])).toThrow(ZodError);
+    expect(() =>
+      ReviewerResultSchema.parse([{ ac_id: 'AC-1', verdict: 'pass', evidence: 'src/a.ts' }]),
+    ).toThrow(ZodError);
+  });
+
+  it('accepts a Synthesizer verdict per Goal and refuses a verdict outside pass and fail', () => {
+    const verdicts = [
+      { goal_id: 'G1', verdict: 'pass', gaps: [] },
+      {
+        goal_id: 'G2',
+        verdict: 'fail',
+        gaps: ['AC-2: no branch for an empty Ticket.'],
+        per_ac: [
+          {
+            ac_id: 'AC-2',
+            resolution: 'R-11 says partial and R-12 says met; the stricter verdict, partial, stands.',
+          },
+        ],
+      },
+    ];
+
+    expect(SynthesizerResultSchema.parse(verdicts)).toEqual(verdicts);
+    expect(() =>
+      SynthesizerResultSchema.parse([{ goal_id: 'G1', verdict: 'partial', gaps: [] }]),
+    ).toThrow(ZodError);
+    expect(() =>
+      SynthesizerResultSchema.parse([{ goal_id: 'Goal1', verdict: 'pass', gaps: [] }]),
+    ).toThrow(ZodError);
+  });
+
+  it('accepts a complete Handoff and refuses an unknown reason, an empty ask, or an unknown key', () => {
+    expect(HandoffSchema.parse(handoff)).toEqual(handoff);
+    expect(HandoffSchema.parse({ ...handoff, reason: 'cross_module' })).toMatchObject({
+      reason: 'cross_module',
+    });
+    expect(() => HandoffSchema.parse({ ...handoff, reason: 'tired' })).toThrow(ZodError);
+    expect(() => HandoffSchema.parse({ ...handoff, ask: '' })).toThrow(ZodError);
+    expect(() => HandoffSchema.parse({ ...handoff, surprise: true })).toThrow(ZodError);
+  });
+
+  it('files each Handoff under its own H-n id in the record and defaults the map to empty', () => {
+    const filed = { ...recordWithoutBatchA, handoffs: { 'H-1': handoff } };
+
+    expect(RecordSchema.parse(filed).handoffs).toEqual({ 'H-1': handoff });
+    expect(RecordSchema.parse(recordWithoutBatchA).handoffs).toEqual({});
+    expect(() => RecordSchema.parse({ ...filed, handoffs: { 'H-2': handoff } })).toThrow(ZodError);
+  });
+
+  it('accepts an escalation result with status resolved, partial or cannot, and a non-empty summary', () => {
+    const resolved = {
+      status: 'resolved',
+      summary: 'Added the empty-Ticket branch.',
+      files_changed: ['src/ticket.ts'],
+      follow_ups: ['Add a regression for the empty Ticket.'],
+    };
+
+    expect(EscalationResultSchema.parse(resolved)).toEqual(resolved);
+    expect(
+      EscalationResultSchema.parse({ status: 'cannot', summary: 'Spec conflict.', files_changed: [] }),
+    ).toMatchObject({ status: 'cannot' });
+    expect(() => EscalationResultSchema.parse({ ...resolved, status: 'done' })).toThrow(ZodError);
+    expect(() => EscalationResultSchema.parse({ ...resolved, summary: '' })).toThrow(ZodError);
+  });
+
+  it('accepts the escalation_run Stage and the dispatch Event and Effect shapes', () => {
+    const reviewerRun = { id: 'R-1', stage: 'validate', persona: 'reviewer', boot_id: 'boot-1' };
+    const otherReviewerRun = { ...reviewerRun, id: 'R-2' };
+
+    expect(StageSchema.parse('escalation_run')).toBe('escalation_run');
+    expect(EventSchema.parse({ type: 'validate_dispatch', bundle_count: 2 })).toEqual({
+      type: 'validate_dispatch',
+      bundle_count: 2,
+    });
+    expect(EventSchema.parse({ type: 'synthesize_dispatch' })).toEqual({
+      type: 'synthesize_dispatch',
+    });
+    for (const bundle_count of [0, -1, 1.5]) {
+      expect(() => EventSchema.parse({ type: 'validate_dispatch', bundle_count })).toThrow(ZodError);
+    }
+    expect(() => EventSchema.parse({ type: 'synthesize_dispatch', extra: true })).toThrow(ZodError);
+    expect(
+      EffectSchema.parse({ type: 'run_personas', runs: [reviewerRun, otherReviewerRun] }),
+    ).toEqual({ type: 'run_personas', runs: [reviewerRun, otherReviewerRun] });
+    expect(() => EffectSchema.parse({ type: 'run_personas', runs: [reviewerRun] })).toThrow(
+      ZodError,
+    );
+  });
+
+  it('requires the escalation Persona Run, not the escalation Gate, to commit its status 0 report', () => {
+    const escalationReport = {
+      run_id: 'R-30',
+      stage: 'escalation_run',
+      persona: 'escalation',
+      status: 0,
+      summary: 'Resolved.',
+      result: {
+        kind: 'escalation',
+        entry: { status: 'resolved', summary: 'Resolved.', files_changed: ['src/ticket.ts'] },
+      },
+      commit: commitFact,
+      end_snapshot: endSnapshot,
+    };
+    const withoutCommit: Record<string, unknown> = { ...escalationReport };
+    delete withoutCommit.commit;
+    delete withoutCommit.end_snapshot;
+
+    expect(RunReportSchema.parse(escalationReport)).toEqual(escalationReport);
+    expect(() => RunReportSchema.parse(withoutCommit)).toThrow(ZodError);
+  });
+
+  const reviewerEntries = [
+    { ac_id: 'AC-1', verdict: 'met', evidence: 'src/ticket.ts:12 returns the Ticket.' },
+    {
+      ac_id: 'AC-2',
+      verdict: 'missing',
+      evidence: 'src/ticket.ts has no empty-Ticket branch.',
+      gaps: ['No branch for an empty Ticket in src/ticket.ts.'],
+    },
+  ];
+  const reviewerReport = {
+    run_id: 'R-40',
+    stage: 'validate',
+    persona: 'reviewer',
+    status: 0,
+    summary: 'Reviewed G1.',
+    result: { kind: 'reviewer', entries: reviewerEntries },
+  };
+
+  it('accepts a Reviewer run_report whose result is the entries list, and stores it under its Run id', () => {
+    expect(RunReportSchema.parse(reviewerReport)).toEqual(reviewerReport);
+
+    const stored = RecordSchema.parse({
+      ...recordWithoutBatchA,
+      run_reports: { 'R-40': reviewerReport },
+    });
+    expect(stored.run_reports).toEqual({ 'R-40': reviewerReport });
+  });
+
+  it('accepts a Synthesizer run_report under validate and an escalation run_report under escalation_run', () => {
+    const synthesizerReport = {
+      run_id: 'R-41',
+      stage: 'validate',
+      persona: 'synthesizer',
+      status: 0,
+      result: {
+        kind: 'synthesizer',
+        entries: [{ goal_id: 'G1', verdict: 'pass', gaps: [] }],
+      },
+    };
+    const escalation = {
+      run_id: 'R-42',
+      stage: 'escalation_run',
+      persona: 'escalation',
+      status: 1,
+      result: {
+        kind: 'escalation',
+        entry: { status: 'partial', summary: 'Half done.', files_changed: ['src/ticket.ts'] },
+      },
+    };
+
+    expect(RunReportSchema.parse(synthesizerReport)).toEqual(synthesizerReport);
+    expect(RunReportSchema.parse(escalation)).toEqual(escalation);
+  });
+
+  it('refuses a result kind that the report Stage does not host', () => {
+    // Status 1 carries no commit, so each refusal below is the kind-to-Stage check alone.
+    const reviewerOnRed = {
+      run_id: 'R-43',
+      stage: 'implement:red',
+      persona: 'implementer',
+      status: 1,
+      result: { kind: 'reviewer', entries: reviewerEntries },
+    };
+    const greenOnValidate = {
+      run_id: 'R-44',
+      stage: 'validate',
+      persona: 'reviewer',
+      status: 1,
+      result: { kind: 'green', goal: 'G1', scenario_ids: [], changed_paths: [] },
+    };
+    const reviewerOnEscalation = {
+      run_id: 'R-45',
+      stage: 'escalation_run',
+      persona: 'escalation',
+      status: 1,
+      result: { kind: 'reviewer', entries: reviewerEntries },
+    };
+
+    expect(() => RunReportSchema.parse(reviewerOnRed)).toThrow(ZodError);
+    expect(() => RunReportSchema.parse(greenOnValidate)).toThrow(ZodError);
+    expect(() => RunReportSchema.parse(reviewerOnEscalation)).toThrow(ZodError);
+  });
+
+  it('applies each kind its own rules, so a Reviewer entry with no gap or a foreign shape is refused', () => {
+    const entryWithoutGap = [{ ac_id: 'AC-2', verdict: 'partial', evidence: 'src/ticket.ts' }];
+
+    expect(() =>
+      RunReportSchema.parse({
+        ...reviewerReport,
+        result: { kind: 'reviewer', entries: entryWithoutGap },
+      }),
+    ).toThrow(ZodError);
+    expect(() =>
+      RunReportSchema.parse({
+        ...reviewerReport,
+        result: { kind: 'escalation', entries: reviewerEntries },
+      }),
+    ).toThrow(ZodError);
+  });
+
+  it('accepts a reviewer_report event carrying only its Run id and status code', () => {
+    expect(EventSchema.parse({ type: 'reviewer_report', run_id: 'R-40', status: 0 })).toEqual({
+      type: 'reviewer_report',
+      run_id: 'R-40',
+      status: 0,
+    });
+    expect(() => EventSchema.parse({ type: 'reviewer_report', run_id: 'R-40', status: 3 })).toThrow(
+      ZodError,
+    );
+    expect(() => EventSchema.parse({ type: 'reviewer_report', status: 0 })).toThrow(ZodError);
   });
 });

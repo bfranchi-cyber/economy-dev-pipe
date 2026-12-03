@@ -24,6 +24,17 @@ function stringValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/**
+ * A spec conflict's Correct-Course route. The escalation Gate has no Correct-Course decision of its own:
+ * the route is Ask Human's edit_plan, so the Gate says so rather than offering a choice it cannot make.
+ */
+const CORRECT_COURSE_NOTE =
+  "this spec conflict reaches Correct-Course through Ask Human's edit_plan route, not from this Gate; approve, edit or reject here.";
+
+function modelList(value: unknown): string {
+  return Array.isArray(value) ? value.map(stringValue).join(', ') : stringValue(value);
+}
+
 function evidenceLines(kind: GateKind, evidence: GateEvidence): string[] {
   switch (kind) {
     case 'spec':
@@ -53,7 +64,8 @@ function evidenceLines(kind: GateKind, evidence: GateEvidence): string[] {
           : `Handoff summary (reason, attempts, ask): ${stringValue(evidence.handoff)}`,
         evidence.targetModels === undefined
           ? ''
-          : `Target model choices: ${stringValue(evidence.targetModels)}`,
+          : `Target model choices (the first is pre-selected): ${modelList(evidence.targetModels)}`,
+        evidence.correctCourse === true ? `Correct-Course: ${CORRECT_COURSE_NOTE}` : '',
       ];
     case 'push':
       return [

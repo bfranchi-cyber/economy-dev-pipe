@@ -15,6 +15,8 @@ export function makeRecord(overrides: Partial<ServerRecord> = {}): ServerRecord 
     run_reports: {},
     snapshots: {},
     overrides: {},
+    review_bundles: {},
+    handoffs: {},
     ...overrides,
   };
 }

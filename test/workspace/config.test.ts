@@ -34,6 +34,7 @@ describe('loadConfig', () => {
         git: { base: 'main', protected: ['main', 'master', 'develop'] },
         checkpoint: { n: 3 },
         failures: { max: 20 },
+        review: { bundle_tokens: { cheap: 8000 } },
         tiers: {},
         persona_tiers: {},
       },
@@ -53,6 +54,7 @@ describe('loadConfig', () => {
         git: { base: 'develop', protected: ['main'] },
         checkpoint: { n: 3 },
         failures: { max: 20 },
+        review: { bundle_tokens: { cheap: 8000 } },
         tiers: {},
         persona_tiers: {},
       },
@@ -252,6 +254,58 @@ describe('loadConfig', () => {
     expect(await loadConfig(spaced)).toMatchObject({
       ok: false,
       error: { code: 'E_CONFIG_INVALID', message: expect.stringContaining('tiers.high') as string },
+    });
+  });
+
+  it('merges Review Bundle budgets per Tier, the local layer replacing only the Tier it names', async () => {
+    const root = await createRoot({
+      'config.yml': 'review:\n  bundle_tokens:\n    cheap: 6000\n    medium: 12000\n',
+      'config.local.yml': 'review:\n  bundle_tokens:\n    cheap: 4000\n',
+    });
+
+    expect(await loadConfig(root)).toMatchObject({
+      ok: true,
+      data: { review: { bundle_tokens: { cheap: 4000, medium: 12000 } } },
+    });
+  });
+
+  it('refuses a non-positive or non-integer Review Bundle budget, naming the key', async () => {
+    const zero = await createRoot({ 'config.yml': 'review:\n  bundle_tokens:\n    cheap: 0\n' });
+    const fractional = await createRoot({
+      'config.yml': 'review:\n  bundle_tokens:\n    medium: 1.5\n',
+    });
+
+    expect(await loadConfig(zero)).toMatchObject({
+      ok: false,
+      error: {
+        code: 'E_CONFIG_INVALID',
+        message: expect.stringContaining('review.bundle_tokens.cheap') as string,
+      },
+    });
+    expect(await loadConfig(fractional)).toMatchObject({
+      ok: false,
+      error: {
+        code: 'E_CONFIG_INVALID',
+        message: expect.stringContaining('review.bundle_tokens.medium') as string,
+      },
+    });
+  });
+
+  it('refuses a Review Bundle tier name that is not a tier name, and an unknown key under review', async () => {
+    const badTier = await createRoot({
+      'config.yml': 'review:\n  bundle_tokens:\n    Cheap: 100\n',
+    });
+    const unknownKey = await createRoot({
+      'config.yml': 'review:\n  bundle_tokens:\n    cheap: 100\n  limit: 2\n',
+    });
+
+    expect(await loadConfig(badTier)).toMatchObject({ ok: false, error: { code: 'E_CONFIG_INVALID' } });
+    expect(await loadConfig(unknownKey)).toMatchObject({
+      ok: false,
+      error: {
+        code: 'E_CONFIG_INVALID',
+        message: expect.stringContaining('review.limit') as string,
+      },
     });
   });
 

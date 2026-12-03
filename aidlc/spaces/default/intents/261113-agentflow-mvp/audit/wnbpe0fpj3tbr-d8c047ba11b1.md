@@ -7729,3 +7729,48 @@
 **Details**: brief for stage:code-generation using current content; the earlier approval is unchanged
 
 ---
+
+## Session Start
+**Timestamp**: 2026-12-03T17:25:36Z
+**Event**: SESSION_STARTED
+**Source**: startup
+**Session**: 903bff53-697c-4b51-a8fe-1482bbc499d7
+
+---
+
+## Session End
+**Timestamp**: 2026-12-03T17:32:22Z
+**Event**: SESSION_ENDED
+**Reason**: other
+
+---
+
+## Error Logged
+**Timestamp**: 2026-12-03T17:37:07Z
+**Event**: ERROR_LOGGED
+**Tool**: aidlc-state
+**Command**: aidlc-state engine state practices-promote --help
+**Error**: Usage: aidlc-state.ts practices-promote --team-practices <path> --discovered-rules <path> [--affirming-user <name>] [--target-dir <path>]
+
+---
+
+## Error Logged
+**Timestamp**: 2026-12-03T17:37:08Z
+**Event**: ERROR_LOGGED
+**Tool**: aidlc-state
+**Command**: aidlc-state engine state practices-event --help
+**Error**: Usage: aidlc-state.ts practices-event --type <discovered|override|empty> [--field "Key: Value"]...
+
+---
+
+## Rule Learned
+**Timestamp**: 2026-12-03T17:38:53Z
+**Event**: RULE_LEARNED
+**Stage**: code-generation
+**Candidate-ID**: c1
+**Content-Hash**: 6b9cd39720fd124736fd581af698b7955eb14907020ea54dbdc853aab9fd8b24
+**Destination**: <project-dir>\aidlc\spaces\default\memory\team.md
+**Heading**: ## Corrections
+**Source**: orchestrator
+
+---

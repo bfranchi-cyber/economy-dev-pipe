@@ -31,6 +31,11 @@ export class GitEffectError extends Error {
 /** Every pathspec names exactly the path given: no magic, no globbing, no `:` prefixes. */
 const LITERAL_PATHSPECS: Environment = { GIT_LITERAL_PATHSPECS: '1' };
 
+/** The ref a Run's discard creates: `refs/agentflow/<KEY>/<run-id>`, one per Run (FR-43). */
+export function discardRefName(key: string, runId: string): string {
+  return `refs/agentflow/${key}/${runId}`;
+}
+
 export function isGitEffect(effect: PendingEffect): effect is GitEffect {
   return 'payload' in effect;
 }

@@ -77,6 +77,7 @@ const stageDefinitions: Record<Stage, StageDefinition> = {
   'implement:refactor': { owner: 'persona', persona: 'refactorer', phase: 'refactor' },
   checks: { owner: 'tool' },
   escalation: { owner: 'gate' },
+  escalation_run: { owner: 'persona', persona: 'escalation' },
   trace: { owner: 'tool' },
   validate: { owner: 'tool' },
   push: { owner: 'gate' },
@@ -168,12 +169,12 @@ const rowDefinitions: readonly RowDefinition[] = [
     1,
   ],
   ['G-21', goalPhaseStages, 'run_report', 'status_2', 'escalation', 'persona', undefined, 2],
-  ['G-22', 'escalation', 'gate_decision', 'approve', 'escalation', 'gate', 'approve'],
+  ['G-22', 'escalation', 'gate_decision', 'approve', 'escalation_run', 'gate', 'approve'],
   ['G-23', 'escalation', 'gate_decision', 'edit', 'same_phase', 'gate', 'edit'],
   ['G-24', 'escalation', 'gate_decision', 'reject', 'stopped', 'gate', 'reject'],
-  ['G-25', 'escalation', 'escalation_result', 'resolved', 'checks', 'tool'],
-  ['G-26', 'escalation', 'escalation_result', 'partial', 'ask_human', 'tool'],
-  ['G-27', 'escalation', 'escalation_result', 'cannot', 'ask_human', 'tool'],
+  ['G-25', 'escalation_run', 'escalation_result', 'resolved', 'checks', 'tool'],
+  ['G-26', 'escalation_run', 'escalation_result', 'partial', 'ask_human', 'tool'],
+  ['G-27', 'escalation_run', 'escalation_result', 'cannot', 'ask_human', 'tool'],
   ['G-28', 'trace', 'trace_result', 'no_gap', 'validate', 'tool'],
   ['G-29', 'trace', 'trace_result', 'gap', 'implement:green', 'tool'],
   ['G-30', 'validate', 'validate_result', 'all_met', 'push', 'tool'],
@@ -215,6 +216,10 @@ const rowDefinitions: readonly RowDefinition[] = [
     'gate',
     'strengthen_test',
   ],
+  // A resolved escalation from a Red or Triage Goal Phase re-enters triage, as G-9 does; G-25 keeps the Green and Refactor cases.
+  ['G-59', 'escalation_run', 'escalation_result', 'resolved_before_green', 'implement:triage', 'tool'],
+  // A stuck escalation Run reopens the escalation Gate, as G-21 does for a Goal Phase; scoped to escalation_run only (FR-25).
+  ['G-60', 'escalation_run', 'run_report', 'status_2', 'escalation', 'persona', undefined, 2],
 ];
 
 const rows: GraphRow[] = rowDefinitions.map(

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   StateSchema,
@@ -46,6 +47,11 @@ export function endSnapshotKey(runId: string): string {
  */
 export function commitSnapshotKey(runId: string): string {
   return `${runId}:commit`;
+}
+
+/** A fresh Run id: the server's default when no id source is injected. */
+export function newRunId(): string {
+  return `R-${randomUUID()}`;
 }
 
 export class ToolFailure extends Error {
@@ -331,6 +337,8 @@ export function initialRecord(bootId: string): ServerRecord {
     run_reports: {},
     snapshots: {},
     overrides: {},
+    review_bundles: {},
+    handoffs: {},
   };
 }
 

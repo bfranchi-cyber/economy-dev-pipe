@@ -454,9 +454,54 @@ function withRows(rows: GraphRow[]): StageGraph {
   return { ...DEFAULT_GRAPH, rows };
 }
 
+/**
+ * The B7 Batch A escalation fix: the catalog above is the pre-change snapshot, and these are the only
+ * fields that change. G-22 approves the Gate into the Persona Stage; G-25 to G-27 read its result from it.
+ */
+const escalationRetargets: Record<string, Partial<(typeof catalog)[number]>> = {
+  'G-22': { to: 'escalation_run' },
+  'G-25': { from: 'escalation_run' },
+  'G-26': { from: 'escalation_run' },
+  'G-27': { from: 'escalation_run' },
+};
+
 describe('stage graph', () => {
-  it.each(catalog)('$id matches its FR-4 row', ({ id, from, event, condition, to, owner }) => {
+  it.each(catalog)('$id matches its FR-4 row', (entry) => {
+    const { id, from, event, condition, to, owner } = { ...entry, ...escalationRetargets[entry.id] };
     expect(row(id)).toMatchObject({ from, event, condition, to, owner });
+  });
+
+  it('changes only the four escalation fields of the pre-change row table', () => {
+    const changed = catalog.flatMap((entry) => {
+      const current = row(entry.id);
+      return (['from', 'event', 'condition', 'to', 'owner'] as const)
+        .filter((field) => JSON.stringify(current[field]) !== JSON.stringify(entry[field]))
+        .map((field) => `${entry.id}.${field}`);
+    });
+
+    expect(changed).toEqual(['G-22.to', 'G-25.from', 'G-26.from', 'G-27.from']);
+  });
+
+  it('defines escalation_run as a persona-owned Stage separate from the escalation Gate', () => {
+    expect(DEFAULT_GRAPH.stages.escalation_run).toEqual({ owner: 'persona', persona: 'escalation' });
+    expect(DEFAULT_GRAPH.stages.escalation).toEqual({ owner: 'gate' });
+  });
+
+  it('G-22 approves the escalation Gate into escalation_run, the Stage that issues the Persona Run', () => {
+    expect(row('G-22')).toMatchObject({
+      from: 'escalation',
+      event: 'gate_decision',
+      condition: 'approve',
+      decision: 'approve',
+      to: 'escalation_run',
+      owner: 'gate',
+    });
+  });
+
+  it('G-25, G-26 and G-27 read the escalation result from escalation_run, not from the Gate', () => {
+    for (const id of ['G-25', 'G-26', 'G-27']) {
+      expect(row(id)).toMatchObject({ from: 'escalation_run', event: 'escalation_result' });
+    }
   });
 
   it('G-49 reopens the gate for the edited approved artifact', () => {
@@ -493,8 +538,35 @@ describe('stage graph', () => {
 
   it('keeps the Stage Graph row ids stable while the Persona identities change', () => {
     expect(DEFAULT_GRAPH.rows.map((row) => row.id)).toEqual(
-      Array.from({ length: 58 }, (_, index) => `G-${index + 1}`),
+      Array.from({ length: 60 }, (_, index) => `G-${index + 1}`),
     );
+  });
+
+  it('G-59 completes pre-Green escalation routing: a resolved Red or Triage escalation re-enters triage', () => {
+    expect(row('G-59')).toMatchObject({
+      from: 'escalation_run',
+      event: 'escalation_result',
+      condition: 'resolved_before_green',
+      to: 'implement:triage',
+      owner: 'tool',
+    });
+    expect(row('G-25')).toMatchObject({ condition: 'resolved', to: 'checks' });
+  });
+
+  it('G-60 reopens the escalation Gate when an escalation Run reports stuck (status 2), and only that Stage', () => {
+    expect(row('G-60')).toMatchObject({
+      from: 'escalation_run',
+      event: 'run_report',
+      condition: 'status_2',
+      status: 2,
+      to: 'escalation',
+      owner: 'persona',
+    });
+    expect(DEFAULT_GRAPH.goal_phases).not.toHaveProperty('escalation_run');
+  });
+
+  it('keeps implement:triage tool-owned, so no Persona Run can be issued at triage', () => {
+    expect(DEFAULT_GRAPH.stages['implement:triage']).toEqual({ owner: 'tool', phase: 'triage' });
   });
 
   it('validates the default graph at load time', () => {

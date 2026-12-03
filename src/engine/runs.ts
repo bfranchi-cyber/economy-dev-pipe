@@ -16,11 +16,16 @@ export function withoutStageRuns(runs: RunMap, stage: Stage): RunMap {
   return withoutRuns(runs, (run) => run.stage === stage);
 }
 
+/** The Runs one Persona dispatch effect issues, in issue order. */
+function issuedBy(effect: Effect): readonly Run[] {
+  if (effect.type === 'run_persona') return [effect.run];
+  if (effect.type === 'run_personas') return effect.runs;
+  return [];
+}
+
 /** Adds every Run a Persona dispatch effect issues, keyed by its id. */
 export function withIssuedRuns(runs: RunMap, effects: readonly Effect[]): RunMap {
-  return effects.reduce<RunMap>(
-    (next, effect) =>
-      effect.type === 'run_persona' ? { ...next, [effect.run.id]: effect.run } : next,
-    runs,
-  );
+  return effects
+    .flatMap(issuedBy)
+    .reduce<RunMap>((next, run) => ({ ...next, [run.id]: run }), runs);
 }

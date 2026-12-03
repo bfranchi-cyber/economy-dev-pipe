@@ -65,7 +65,7 @@ async function goalFilesOf(
 }
 
 /** The tree id of a stored or fresh Snapshot; a Snapshot without one cannot be attributed. */
-function treeOf(snapshot: { id?: string } | undefined, message: string): string {
+export function treeOf(snapshot: { id?: string } | undefined, message: string): string {
   if (snapshot?.id === undefined) throw new ToolFailure('E_INVALID_TRANSITION', message);
   return snapshot.id;
 }

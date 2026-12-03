@@ -1,18 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
-import { join, posix } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { nodeFileLayer, type FileLayer } from '../store/file-layer.js';
 import { ticketWorkspacePaths } from './paths.js';
 
-/** Server-written documents: the Spec, Plan, Ticket snapshot, the Trace matrix and the latest test or Check output. */
+/** Server-written documents: the Spec, Plan, Ticket snapshot, the Trace matrix, the verdict and the latest test or Check output. */
 const DOCUMENT_NAMES = new Set([
   'requirements.md',
   'plan.md',
   'ticket.json',
   'trace.yml',
+  'verdict.yml',
   'latest-output.md',
 ]);
-const NUMBERED_DOCUMENT_PATTERNS = [/^patch-[1-9]\d*\.md$/, /^correct-course-[1-9]\d*\.md$/];
+const NUMBERED_DOCUMENT_PATTERNS = [
+  /^patch-[1-9]\d*\.md$/,
+  /^correct-course-[1-9]\d*\.md$/,
+  /^handoffs\/H-[1-9]\d*\.yml$/,
+  /^review-bundle-[1-9]\d*\.md$/,
+];
 
 export interface DocumentOptions {
   fileLayer?: FileLayer;
@@ -53,7 +59,7 @@ export async function writeDocument(
   const paths = ticketWorkspacePaths(root, ticketKey);
   const path = paths.document(name);
   const temporary = paths.temporaryDocument((options.id ?? randomUUID)());
-  await fileLayer.mkdir(paths.ticketDirectory, { recursive: true });
+  await fileLayer.mkdir(dirname(path), { recursive: true });
   await fileLayer.writeBytes(temporary, bytes);
   try {
     await fileLayer.rename(temporary, path);

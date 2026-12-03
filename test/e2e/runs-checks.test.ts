@@ -95,12 +95,13 @@ describe('one Goal through Red, triage, Green, Checks, Refactor, Checks and Trac
       }),
     );
 
-    // Trace: the last Goal's Checks pass, the full Trace is clean, and the chain stops at validate (B7).
+    // Trace: the last Goal's Checks pass, the full Trace is clean, and the chain reaches validate (B7).
     const traced = expectOk(await ws.ticket.state_advance({ key, report_run_id: refactor.id }));
     expect(traced.state).toMatchObject({ stage: 'validate' });
-    expect(expectOk(await ws.ticket.state_get({ key }))).toEqual({
-      type: 'run_tool',
-      tool: 'validate',
+    // Validate dispatches its one Review Bundle to one Reviewer Run (FR-22); the Goal is a single bundle.
+    expect(runOf(expectOk(await ws.ticket.state_get({ key })))).toMatchObject({
+      stage: 'validate',
+      persona: 'reviewer',
     });
 
     const record = await recordOf(ws.home);

@@ -10,6 +10,7 @@ import { repoId as calculateRepoId } from '../src/workspace/repo-id.js';
 import {
   AskHumanReasonSchema,
   GateDecisionSchema,
+  HandoffReasonSchema,
   RunResultSchema,
   StatusCodeSchema,
   TicketKeySchema,
@@ -18,6 +19,7 @@ import { confirmDescriptor } from '../src/gates/channel.js';
 import { createRepo } from '../src/git/repo.js';
 import { createJiraSource } from '../src/remote/jira.js';
 import { createDocTools } from '../src/tools/doc.js';
+import { createHandoffTools } from '../src/tools/handoff.js';
 import {
   PERSONA_ASK_HUMAN_REASONS,
   createPersonaAskHumanTool,
@@ -122,6 +124,30 @@ async function main(): Promise<void> {
       },
     },
     async (input) => textResult(await runTools.run_report(input)),
+  );
+  // The Handoff a stuck, cross-module or spec-conflict Run stores before it reports status 2 (FR-24, Persona-only).
+  const handoffTools = createHandoffTools({
+    home,
+    repoId: storageRepoId,
+    bootId,
+    workspaceRoot: cwd,
+    repo: createRepo(cwd),
+  });
+  server.registerTool(
+    'handoff_create',
+    {
+      description:
+        'Store the structured Handoff of the active Run: its reason, attempts, ask and constraints; the server fills the rest (Persona-only).',
+      inputSchema: {
+        key: z.string().min(1),
+        run_id: z.string().min(1),
+        reason: HandoffReasonSchema,
+        attempts: z.array(z.string().min(1)),
+        ask: z.string().min(1),
+        constraints: z.array(z.string().min(1)),
+      },
+    },
+    async (input) => textResult(await handoffTools.handoff_create(input)),
   );
   server.registerTool(
     'bundle_get',

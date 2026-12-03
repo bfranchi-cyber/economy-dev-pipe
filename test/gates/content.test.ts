@@ -64,6 +64,37 @@ describe('gateContent', () => {
     expect(content).toContain('overlap warning');
   });
 
+  it('names the stuck Run Handoff and the model choices, first one pre-selected, and omits Correct-Course for a stuck Run', async () => {
+    const content = await gateContent({
+      kind: 'escalation',
+      artifact,
+      evidence: {
+        handoff: 'reason: stuck; attempts: tried A; tried B; ask: Which module owns retries?',
+        targetModels: ['high-model', 'haiku-5.5', 'medium-model'],
+        correctCourse: false,
+      },
+    });
+    expect(content).toContain('reason: stuck; attempts: tried A; tried B; ask: Which module owns retries?');
+    expect(content).toContain(
+      'Target model choices (the first is pre-selected): high-model, haiku-5.5, medium-model',
+    );
+    expect(content).not.toContain('Correct-Course');
+  });
+
+  it('adds the Correct-Course line to the escalation Gate only for a spec_conflict Handoff', async () => {
+    const content = await gateContent({
+      kind: 'escalation',
+      artifact,
+      evidence: {
+        handoff: 'reason: spec_conflict; attempts: none; ask: Is AC-2 still valid?',
+        targetModels: ['high-model'],
+        correctCourse: true,
+      },
+    });
+    expect(content).toContain('Correct-Course:');
+    expect(content).toContain('Ask Human');
+  });
+
   it('truncates bodies above the documented limit with an explanatory note', async () => {
     const oversized = { ...artifact, body: 'x'.repeat(MAX_GATE_BODY_BYTES + 100) };
     const content = await gateContent({ kind: 'spec', artifact: oversized, evidence: {} });

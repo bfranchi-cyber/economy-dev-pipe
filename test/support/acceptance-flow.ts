@@ -1,4 +1,4 @@
-import type { Effect, ToolEnvelope } from '../../src/engine/schemas.js';
+import type { Effect, Run, State, ToolEnvelope } from '../../src/engine/schemas.js';
 import type { PendingGateView } from '../../src/tools/gate.js';
 import { ACCEPTANCE_KEY, type AcceptanceWorkspace } from './acceptance-workspace.js';
 
@@ -68,10 +68,71 @@ export function expectOk<T>(envelope: ToolEnvelope<T>): T {
 }
 
 /** The Run a run_persona directive issues. */
-export function runOf(effect: Effect): { id: string; stage: string; persona: string } {
+export function runOf(effect: Effect): Run {
   if (effect.type !== 'run_persona')
     throw new Error(`Expected a run_persona directive, got ${effect.type}.`);
   return effect.run;
+}
+
+/** The Run the Ticket's current directive issues. */
+export async function currentRun(ws: AcceptanceWorkspace): Promise<Run> {
+  return runOf(expectOk(await ws.ticket.state_get({ key: ACCEPTANCE_KEY })));
+}
+
+/** Applies the stored report of one Run to State, by the Run id it reports; returns the State it settled to. */
+export async function advanceOn(ws: AcceptanceWorkspace, runId: string): Promise<State> {
+  return expectOk(await ws.ticket.state_advance({ key: ACCEPTANCE_KEY, report_run_id: runId })).state;
+}
+
+/**
+ * A Goal Phase Run's files, commit and status 0 report. Its files are written first, then committed as the Run's
+ * own commit; the Conductor advances on the stored report afterwards.
+ */
+export async function reportGoalPhase(
+  ws: AcceptanceWorkspace,
+  runId: string,
+  phase: 'red' | 'green' | 'refactor',
+  goalId: string,
+  scenarioIds: string[],
+  writes: Readonly<Record<string, string>> = {},
+): Promise<void> {
+  for (const [path, content] of Object.entries(writes)) await ws.repo.writeFile(path, content);
+  expectOk(
+    await ws.ticket.commit_prepare({
+      key: ACCEPTANCE_KEY,
+      run_id: runId,
+      goal_id: goalId,
+      phase,
+      summary: `${phase} ${goalId}`,
+    }),
+  );
+  expectOk(
+    await ws.run.run_report({
+      key: ACCEPTANCE_KEY,
+      run_id: runId,
+      status: 0,
+      summary: `${phase} ${goalId} done`,
+      result: {
+        kind: phase,
+        goal: goalId,
+        scenario_ids: scenarioIds,
+        changed_paths: Object.keys(writes),
+      },
+    }),
+  );
+}
+
+/** One Goal Phase Run to completion: its report, then the advance it settles to. */
+export async function finishGoalPhase(
+  ws: AcceptanceWorkspace,
+  runId: string,
+  phase: 'red' | 'green' | 'refactor',
+  goalId: string,
+  scenarioIds: string[],
+  writes: Readonly<Record<string, string>> = {},
+): Promise<State> {
+  await reportGoalPhase(ws, runId, phase, goalId, scenarioIds, writes);
+  return advanceOn(ws, runId);
 }
 
 /**

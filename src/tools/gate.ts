@@ -49,6 +49,13 @@ import { readDocument, writeDocument } from '../workspace/documents.js';
 import { getRepoPaths, ticketWorkspacePaths } from '../workspace/paths.js';
 import { readCurrentPlan } from './doc.js';
 import { checkFrozen, restoreApproved, type ApprovedArtifact } from './freeze.js';
+import {
+  escalationChoices,
+  escalationGateFacts,
+  escalationSummaryFor,
+  issueEscalation,
+  type EscalationGateFacts,
+} from './escalation.js';
 import { createToolSupport, errorResult, failureEnvelope, ToolFailure } from './tool-support.js';
 
 const GateRequestInputSchema = z
@@ -66,6 +73,8 @@ const GateConfirmInputSchema = z
     decision: GateDecisionSchema,
     note: z.string().optional(),
     run_id: z.string().min(1).optional(),
+    /** The model an escalation Gate's approval chooses for its Run; the pre-selected model when absent. */
+    model: z.string().min(1).optional(),
   })
   .strict();
 
@@ -112,6 +121,7 @@ interface GateArtifactContext {
   reason?: z.infer<typeof AskHumanReasonSchema>;
   evidence?: string;
   scheduling?: { waves: string[][]; warnings: string[] };
+  escalation?: EscalationGateFacts;
 }
 
 interface PendingRequest {
@@ -276,10 +286,12 @@ async function readArtifact(
     }
   }
 
+  // An Ask Human answering an escalation's partial or cannot result shows that Run's summary when none was given.
+  const shownEvidence = evidence ?? escalationSummaryFor(record, reason);
   const body = [
     `Gate kind: ${kind}`,
     ...(reason ? [`Reason: ${reason}`] : []),
-    ...(evidence ? [`Evidence: ${evidence}`] : []),
+    ...(shownEvidence ? [`Evidence: ${shownEvidence}`] : []),
   ].join('\n');
   const bytes = Buffer.from(body, 'utf8');
   return {
@@ -287,7 +299,10 @@ async function readArtifact(
     body,
     bytes,
     ...(reason ? { reason } : {}),
-    ...(evidence ? { evidence } : {}),
+    ...(shownEvidence ? { evidence: shownEvidence } : {}),
+    ...(kind === 'escalation'
+      ? { escalation: await escalationGateFacts(options.workspaceRoot, record) }
+      : {}),
   };
 }
 
@@ -300,6 +315,13 @@ async function shownContent(kind: GateKind, context: GateArtifactContext): Promi
       ...(context.evidence ? { evidence: context.evidence } : {}),
       ...(context.scheduling
         ? { waves: context.scheduling.waves, warnings: context.scheduling.warnings }
+        : {}),
+      ...(context.escalation
+        ? {
+            handoff: context.escalation.handoff,
+            targetModels: context.escalation.models,
+            correctCourse: context.escalation.correctCourse,
+          }
         : {}),
     },
   });
@@ -491,7 +513,14 @@ async function makeDecisionRecord(
   shown: string,
   ids: () => string,
   now: () => string,
-): Promise<{ record: ServerRecord; gateRecord: GateRecord; state: State; rowId: string }> {
+  model: string | undefined,
+): Promise<{
+  record: ServerRecord;
+  gateRecord: GateRecord;
+  state: State;
+  rowId: string;
+  issueLine?: string;
+}> {
   const { gate } = pending;
   const parsedGate = GateSchema.safeParse({ kind: gate.kind, decision: response.decision });
   if (!parsedGate.success)
@@ -512,6 +541,13 @@ async function makeDecisionRecord(
     }
   }
 
+  const approvesEscalation = gate.kind === 'escalation' && validGate.decision === 'approve';
+  if (model !== undefined && !approvesEscalation) {
+    throw new ToolFailure(
+      'E_BAD_INPUT',
+      'A model is chosen only when approving the escalation Gate.',
+    );
+  }
   const decision = decide(record.state, { type: 'gate_decision', gate: validGate }, DEFAULT_GRAPH, {
     now: now(),
     ids,
@@ -552,6 +588,16 @@ async function makeDecisionRecord(
     }
   }
 
+  // An approved escalation issues its Run on the chosen model (or the pre-selected one), and names it for the Memlog.
+  let decided: State = decision.state;
+  let issueLine: string | undefined;
+  if (approvesEscalation) {
+    const choices = await escalationChoices(options.workspaceRoot);
+    const issued = issueEscalation(record, decision.state, model ?? choices.preselected, choices);
+    decided = issued.state;
+    issueLine = issued.memlog;
+  }
+
   const gateRecord = await buildGateRecord({
     kind: gate.kind,
     response,
@@ -580,7 +626,7 @@ async function makeDecisionRecord(
     fileLayer,
     gate.kind,
     validGate.decision,
-    completedState(decision.state, gate.kind, validGate.decision),
+    completedState(decided, gate.kind, validGate.decision),
   );
   let counterState: State = { ...state, counters: record.counters };
   // The counters are applied here, from the record: a strengthen_test is a requested revision, so an edit.
@@ -598,8 +644,16 @@ async function makeDecisionRecord(
     approved_versions,
     overrides: triage.overrides,
     pending_triage: triage.pending,
+    // An approved escalation starts its Run with a fresh retry budget (FR-25).
+    ...(approvesEscalation ? { escalation_attempts: 0 } : {}),
   };
-  return { record: nextRecord, gateRecord, state: nextRecord.state, rowId: decision.row_id };
+  return {
+    record: nextRecord,
+    gateRecord,
+    state: nextRecord.state,
+    rowId: decision.row_id,
+    ...(issueLine === undefined ? {} : { issueLine }),
+  };
 }
 
 async function commitDecision(
@@ -613,6 +667,7 @@ async function commitDecision(
   shown: string,
   ids: () => string,
   now: () => string,
+  model?: string,
 ): Promise<ToolEnvelope<GateDecisionView>> {
   const decision = await makeDecisionRecord(
     options,
@@ -624,6 +679,7 @@ async function commitDecision(
     shown,
     ids,
     now,
+    model,
   );
   await appendMemlog(
     getRepoPaths(options.home, options.repoId, key).memlog,
@@ -634,6 +690,13 @@ async function commitDecision(
     },
     fileLayer,
   );
+  if (decision.issueLine !== undefined) {
+    await appendMemlog(
+      getRepoPaths(options.home, options.repoId, key).memlog,
+      { timestamp: now(), row_id: decision.rowId, message: decision.issueLine },
+      fileLayer,
+    );
+  }
   const memlogPath = getRepoPaths(options.home, options.repoId, key).memlog;
   const committed = await support.commitRecord(key, {
     ...decision.record,
@@ -868,6 +931,7 @@ export function createGateTools(options: GateToolsOptions): {
             content,
             ids,
             now,
+            parsed.data.model,
           );
         });
       }

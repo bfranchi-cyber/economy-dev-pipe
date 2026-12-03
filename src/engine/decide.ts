@@ -1,7 +1,7 @@
 import { failureSignature } from './signature.js';
 import { updateCounters } from './counters.js';
 import { continueAfterAskHuman, checkpointReason, raiseAskHuman } from './ask-human.js';
-import { runById, withIssuedRuns, withoutStageRuns } from './runs.js';
+import { runById, withIssuedRuns, withoutRuns, withoutStageRuns } from './runs.js';
 import { currentWaveGoals, nextOpenWaveIndex, waveOfGoal } from './waves.js';
 import {
   EffectSchema,
@@ -147,6 +147,15 @@ function matchesGateCondition(condition: string, state: State, event: GateEvent)
   return decision === condition;
 }
 
+function isResolvedEscalation(event: Event): boolean {
+  return event.type === 'escalation_result' && event.result === 'resolved';
+}
+
+/** A Goal Phase before Green: its Goal has not yet passed Green, so triage re-runs before Green. */
+function isBeforeGreen(state: State): boolean {
+  return state.cursor?.phase === 'red' || state.cursor?.phase === 'triage';
+}
+
 function conditionMatches(row: GraphRow, state: State, event: Event): boolean {
   const { condition } = row;
   if (condition.startsWith('status_')) return matchesRunReport(condition, state, event);
@@ -186,7 +195,12 @@ function conditionMatches(row: GraphRow, state: State, event: Event): boolean {
       return event.type === 'triage_result' && event.result === 'wrong_reason';
     case 'other_anomaly':
       return event.type === 'triage_result' && event.result === 'other_anomaly';
+      // A resolved escalation from a Goal Phase past Green is G-25's: it goes to the Checks.
     case 'resolved':
+      return isResolvedEscalation(event) && !isBeforeGreen(state);
+    // A resolved escalation from Red or Triage re-enters triage (G-59): the Goal never reached Green.
+    case 'resolved_before_green':
+      return isResolvedEscalation(event) && isBeforeGreen(state);
     case 'partial':
     case 'cannot':
       return event.type === 'escalation_result' && event.result === condition;
@@ -267,17 +281,95 @@ function matchingGate(state: State, graph: StageGraph): GateKind | undefined {
   return gateKindFor(state.stage, graph);
 }
 
+/** The one Run-builder the engine uses: its id comes from `ids()`, its time and boot from the inputs. */
+function makeRun(stage: Stage, persona: string, inputs: DecideInputs): Run {
+  return { id: inputs.ids(), stage, persona, started_at: inputs.now, boot_id: inputs.boot_id };
+}
+
+function runPersonaEffect(stage: Stage, persona: string, inputs: DecideInputs): Effect {
+  return EffectSchema.parse({ type: 'run_persona', run: makeRun(stage, persona, inputs) });
+}
+
+/** `count` parallel Runs of one Persona: a single Run is the ordinary effect, two or more the plural one. */
+function runPersonasEffect(
+  stage: Stage,
+  persona: string,
+  count: number,
+  inputs: DecideInputs,
+): Effect {
+  if (count === 1) return runPersonaEffect(stage, persona, inputs);
+  const runs = Array.from({ length: count }, () => makeRun(stage, persona, inputs));
+  return EffectSchema.parse({ type: 'run_personas', runs });
+}
+
 function runEffect(stage: Stage, graph: StageGraph, inputs: DecideInputs): Effect | undefined {
   const definition = graph.stages[stage];
   if (definition?.owner !== 'persona' || !definition.persona) return undefined;
-  const run: Run = {
-    id: inputs.ids(),
-    stage,
-    persona: definition.persona,
-    started_at: inputs.now,
-    boot_id: inputs.boot_id,
+  return runPersonaEffect(stage, definition.persona, inputs);
+}
+
+type DispatchEvent = Extract<
+  Event,
+  {
+    type:
+      | 'validate_dispatch'
+      | 'synthesize_dispatch'
+      | 'reviewer_report'
+      | 'synthesizer_report';
+  }
+>;
+
+const REVIEWER_PERSONA = 'reviewer';
+const SYNTHESIZER_PERSONA = 'synthesizer';
+
+function hasActiveRun(state: State, persona: string): boolean {
+  return Object.values(state.runs).some((run) => run.persona === persona);
+}
+
+function issuing(state: State, effect: Effect): Decision {
+  return { state: { ...state, runs: withIssuedRuns(state.runs, [effect]) }, effects: [effect] };
+}
+
+/**
+ * A validate Persona's report has ended its Run: only that Run leaves State, and its siblings stay active. A
+ * failed report is not counted here, because the Loop Checkpoint counts Goal Phase failures and `validate` has
+ * no Goal Phase; the tool layer counts and decides re-dispatch. The persona must match the event's own Persona.
+ */
+function runReported(state: State, runId: string, persona: string): Decision {
+  const run = runById(state.runs, runId);
+  if (!run || run.persona !== persona || run.stage !== 'validate')
+    return invalidTransition(state, `The report does not match an active ${persona} Run.`);
+  return {
+    state: { ...state, runs: withoutRuns(state.runs, (candidate) => candidate.id === run.id) },
+    effects: [],
   };
-  return EffectSchema.parse({ type: 'run_persona', run });
+}
+
+/**
+ * The parallel Reviewer dispatch and the Synthesizer dispatch at `validate` (FR-22, FR-23). They are not
+ * Stage Graph rows: they add Runs while the cursor stays at `validate`. Each is refused while a Run of
+ * its own Persona is still in State, so a dispatch never doubles up an active Reviewer or Synthesizer.
+ */
+function dispatchDecision(state: State, event: DispatchEvent, inputs: DecideInputs): Decision {
+  if (state.stage !== 'validate')
+    return invalidTransition(state, `${event.type} needs the validate Stage.`);
+  if (event.type === 'reviewer_report') return runReported(state, event.run_id, REVIEWER_PERSONA);
+  if (event.type === 'synthesizer_report') {
+    return runReported(state, event.run_id, SYNTHESIZER_PERSONA);
+  }
+  if (event.type === 'validate_dispatch') {
+    if (hasActiveRun(state, REVIEWER_PERSONA))
+      return invalidTransition(state, 'Reviewer Runs of an earlier dispatch are still active.');
+    return issuing(
+      state,
+      runPersonasEffect('validate', REVIEWER_PERSONA, event.bundle_count, inputs),
+    );
+  }
+  if (hasActiveRun(state, REVIEWER_PERSONA))
+    return invalidTransition(state, 'The Synthesizer waits until every Reviewer Run has reported.');
+  if (hasActiveRun(state, SYNTHESIZER_PERSONA))
+    return invalidTransition(state, 'A Synthesizer Run is already active.');
+  return issuing(state, runPersonaEffect('validate', SYNTHESIZER_PERSONA, inputs));
 }
 
 function effectsFor(target: Stage, graph: StageGraph, inputs: DecideInputs): Effect[] {
@@ -365,6 +457,8 @@ function updateCursor(
   if (row.id === NEXT_WAVE_ROW) return enterNextWave(state, cursor);
   const goals: Goals = { ...cursor.goals };
   if (row.id === 'G-17' || row.id === 'G-18') goals[cursor.goal] = 'done';
+  // The Red Run finished by escalation is checked, as G-9 checks a Red Goal, before triage runs.
+  if (row.id === 'G-59') goals[cursor.goal] = 'checked';
   if (cursor.phase === 'red' && event.type === 'run_report' && event.status === 0)
     goals[cursor.goal] = 'checked';
   for (const goal of returnedGoals(event)) if (hasGoal(goals, goal)) goals[goal] = 'checked';
@@ -494,6 +588,10 @@ function stateForTarget(
   if (row.to === 'escalation') next = updateCounters(next, { type: 'escalation_gate_opened' });
   const gate = gateEvent(event);
   if (gate) next = updateGateCounter(next, gate);
+  // An escalation Run's partial or cannot result asks the human with its own reason, which its Gate names (FR-25).
+  if (row.to === 'ask_human' && event.type === 'escalation_result') {
+    next = { ...next, ask_reason: 'escalation_cannot' };
+  }
   if (row.to === 'ask_human') {
     const waits: State['waits'] = next.waits.includes('ask_human')
       ? next.waits
@@ -543,6 +641,14 @@ export function decide(
   graph: StageGraph,
   inputs: DecideInputs,
 ): Decision {
+  if (
+    event.type === 'validate_dispatch' ||
+    event.type === 'synthesize_dispatch' ||
+    event.type === 'reviewer_report' ||
+    event.type === 'synthesizer_report'
+  )
+    return dispatchDecision(state, event, inputs);
+
   if (event.type === 'run_report' && state.last_report?.run_id === event.run_id) {
     if (state.last_report.status === event.status) {
       return {

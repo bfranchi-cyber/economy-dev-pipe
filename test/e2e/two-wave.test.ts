@@ -3,11 +3,15 @@ import type { ChecksResult, TestRunResult } from '../../src/run/test-runner.js';
 import type { NormalizedCase, ReportFailure, TestReport } from '../../src/run/test-report.js';
 import type { State } from '../../src/engine/schemas.js';
 import {
-  ACCEPTANCE_KEY,
   createAcceptanceWorkspace,
   type AcceptanceWorkspace,
 } from '../support/acceptance-workspace.js';
-import { approveSpecAndPlan, expectOk, runOf } from '../support/acceptance-flow.js';
+import {
+  approveSpecAndPlan,
+  currentRun,
+  finishGoalPhase,
+  runOf,
+} from '../support/acceptance-flow.js';
 
 /**
  * A two-Wave Plan: G1 and G2 are independent (Wave 1), G3 depends on G1 (Wave 2). The test runner and the
@@ -156,39 +160,7 @@ async function finish(
   scenarioIds: string[],
   writes: Record<string, string> = {},
 ): Promise<State> {
-  for (const [path, content] of Object.entries(writes)) await ws.repo.writeFile(path, content);
-  expectOk(
-    await ws.ticket.commit_prepare({
-      key: ACCEPTANCE_KEY,
-      run_id: run.id,
-      goal_id: goalId,
-      phase,
-      summary: `${phase} ${goalId}`,
-    }),
-  );
-  expectOk(
-    await ws.run.run_report({
-      key: ACCEPTANCE_KEY,
-      run_id: run.id,
-      status: 0,
-      summary: `${phase} ${goalId} done`,
-      result: {
-        kind: phase,
-        goal: goalId,
-        scenario_ids: scenarioIds,
-        changed_paths: Object.keys(writes),
-      },
-    }),
-  );
-  return expectOk(await ws.ticket.state_advance({ key: ACCEPTANCE_KEY, report_run_id: run.id }))
-    .state;
-}
-
-/** The Run the Ticket's current directive issues. */
-async function currentRun(
-  ws: AcceptanceWorkspace,
-): Promise<{ id: string; stage: string; persona: string }> {
-  return runOf(expectOk(await ws.ticket.state_get({ key: ACCEPTANCE_KEY })));
+  return finishGoalPhase(ws, run.id, phase, goalId, scenarioIds, writes);
 }
 
 describe('a two-Wave Plan', () => {

@@ -9,6 +9,7 @@ export type BundleSource =
   | 'testOutput'
   | 'changedFiles'
   | 'reviewBundle'
+  | 'reviewerResults'
   | 'projectContext'
   | 'preferencesPitfalls'
   | 'memlog';
@@ -53,7 +54,7 @@ export const BUNDLE_RECIPES: readonly BundleRecipe[] = [
     sources: ['handoff', 'projectContext', 'preferencesPitfalls'],
   },
   { persona: 'reviewer', phase: null, sources: ['reviewBundle'] },
-  { persona: 'synthesizer', phase: null, sources: ['reviewBundle', 'memlog'] },
+  { persona: 'synthesizer', phase: null, sources: ['reviewerResults', 'memlog'] },
   {
     persona: 'walkthrough',
     phase: null,

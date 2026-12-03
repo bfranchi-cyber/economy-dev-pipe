@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createGitRunner } from '../../src/git/git.js';
 import { createRepo, type Repo } from '../../src/git/repo.js';
 import { createDocTools } from '../../src/tools/doc.js';
+import { createHandoffTools } from '../../src/tools/handoff.js';
 import { createRunTools } from '../../src/tools/run.js';
 import { createTicketTools } from '../../src/tools/ticket.js';
 import type { StageRunners } from '../../src/tools/chain.js';
@@ -29,10 +30,22 @@ export interface AcceptanceWorkspace {
   readonly ticket: ReturnType<typeof createTicketTools>;
   readonly run: ReturnType<typeof createRunTools>;
   readonly doc: ReturnType<typeof createDocTools>;
+  readonly handoff: ReturnType<typeof createHandoffTools>;
   cleanup(): Promise<void>;
 }
 
+/**
+ * What a demo adds to the acceptance configuration. `profile: 'validate'` is the B7 profile: the reviewer and
+ * synthesizer Personas (read-only tool sets), a high Tier, and handoff_create on the Goal Personas.
+ * `reviewBundleTokens` is the Reviewer Tier's Review Bundle budget, small enough to split a Goal by file.
+ */
+export interface AcceptanceOptions {
+  readonly profile?: 'validate';
+  readonly reviewBundleTokens?: number;
+}
+
 const PERSONA_TOOLS = ['bundle_get', 'doc_scaffold', 'ask_human', 'run_report'] as const;
+const READ_ONLY_PERSONA_TOOLS = ['bundle_get', 'run_report'] as const;
 const EXECUTOR_TOOLS = [
   'bundle_get',
   'edit',
@@ -46,8 +59,12 @@ const EXECUTOR_TOOLS = [
 ] as const;
 
 /** YAML is a superset of JSON, so the configuration is written as JSON text and parsed by the real loader. */
-function acceptanceConfig(): string {
+function acceptanceConfig(options: AcceptanceOptions): string {
   const node = process.execPath;
+  const review =
+    options.reviewBundleTokens === undefined
+      ? {}
+      : { review: { bundle_tokens: { cheap: options.reviewBundleTokens } } };
   return `${JSON.stringify(
     {
       runner: {
@@ -61,34 +78,42 @@ function acceptanceConfig(): string {
         { id: 'typecheck', kind: 'typecheck', argv: [node, '-e', 'process.exit(0)'] },
         { id: 'test', kind: 'test', argv: [node, VITEST_ENTRY, 'run'] },
       ],
+      ...review,
     },
     null,
     2,
   )}\n`;
 }
 
-function acceptancePersonas(): string {
+/** The Personas of the acceptance repository; the B7 profile adds the validate Personas and handoff_create. */
+function acceptancePersonas(options: AcceptanceOptions): string {
+  const b7 = options.profile === 'validate';
+  const goalTools = b7 ? [...EXECUTOR_TOOLS, 'handoff_create'] : [...EXECUTOR_TOOLS];
   return `${JSON.stringify(
     {
       base_prompt: 'prompts/_senior-base.md',
-      tiers: { cheap: ['model-cheap-test'] },
+      tiers: b7
+        ? { cheap: ['model-cheap-test'], medium: ['model-medium-test'], high: ['model-high-test'] }
+        : { cheap: ['model-cheap-test'] },
       personas: {
         intake: { prompt: 'prompts/intake.md', default: 'cheap', tools: [...PERSONA_TOOLS] },
         planner: { prompt: 'prompts/planner.md', default: 'cheap', tools: [...PERSONA_TOOLS] },
-        implementer: {
-          prompt: 'prompts/implementer.md',
-          default: 'cheap',
-          tools: [...EXECUTOR_TOOLS],
-        },
-        refactorer: {
-          prompt: 'prompts/refactorer.md',
-          default: 'cheap',
-          tools: [...EXECUTOR_TOOLS],
-        },
+        implementer: { prompt: 'prompts/implementer.md', default: 'cheap', tools: goalTools },
+        refactorer: { prompt: 'prompts/refactorer.md', default: 'cheap', tools: goalTools },
         escalation: {
           prompt: 'prompts/escalation.md',
+          default: b7 ? 'high' : 'cheap',
+          tools: goalTools,
+        },
+        reviewer: {
+          prompt: 'prompts/reviewer.md',
           default: 'cheap',
-          tools: [...EXECUTOR_TOOLS],
+          tools: [...READ_ONLY_PERSONA_TOOLS],
+        },
+        synthesizer: {
+          prompt: 'prompts/synthesizer.md',
+          default: b7 ? 'medium' : 'cheap',
+          tools: [...READ_ONLY_PERSONA_TOOLS],
         },
       },
     },
@@ -104,14 +129,14 @@ const VITEST_CONFIG = `export default { test: { globals: true, environment: 'nod
  * A temporary git repository on main with a committed project and an untracked `.agentflow/` folder that
  * holds the real runner, checks, personas and prompts. Nothing here touches the developer's project.
  */
-export async function prepareAcceptanceRepo(): Promise<TempGitRepo> {
+export async function prepareAcceptanceRepo(options: AcceptanceOptions = {}): Promise<TempGitRepo> {
   const repo = await createTempGitRepo();
   try {
     // The deployment .gitignore: the pipeline folder is git-ignored (FR-43), so it is never tracked.
     await repo.writeFile('.gitignore', 'node_modules/\n.agentflow/\n');
     await repo.writeFile('vitest.config.mjs', VITEST_CONFIG);
-    await repo.writeFile('.agentflow/config.yml', acceptanceConfig());
-    await repo.writeFile('.agentflow/personas.yml', acceptancePersonas());
+    await repo.writeFile('.agentflow/config.yml', acceptanceConfig(options));
+    await repo.writeFile('.agentflow/personas.yml', acceptancePersonas(options));
     for (const name of [
       '_senior-base',
       'intake',
@@ -119,6 +144,8 @@ export async function prepareAcceptanceRepo(): Promise<TempGitRepo> {
       'implementer',
       'refactorer',
       'escalation',
+      'reviewer',
+      'synthesizer',
     ]) {
       await repo.writeFile(`.agentflow/prompts/${name}.md`, `# ${name}\n`);
     }
@@ -139,8 +166,9 @@ export async function prepareAcceptanceRepo(): Promise<TempGitRepo> {
 export async function createAcceptanceWorkspace(
   stageRunners?: StageRunners,
   internal?: InternalSeams,
+  options: AcceptanceOptions = {},
 ): Promise<AcceptanceWorkspace> {
-  const repo = await prepareAcceptanceRepo();
+  const repo = await prepareAcceptanceRepo(options);
   const home = await mkdtemp(join(tmpdir(), 'agentflow-acceptance-home-'));
   try {
     const source = new FakeTicketSource();
@@ -176,6 +204,14 @@ export async function createAcceptanceWorkspace(
       workspaceRoot: repo.root,
       now,
     });
+    const handoff = createHandoffTools({
+      home,
+      repoId: ACCEPTANCE_REPO_ID,
+      bootId: ACCEPTANCE_BOOT_ID,
+      workspaceRoot: repo.root,
+      repo: gitRepo,
+      now,
+    });
     return {
       repo,
       home,
@@ -183,6 +219,7 @@ export async function createAcceptanceWorkspace(
       ticket,
       run,
       doc,
+      handoff,
       cleanup: async () => {
         await repo.cleanup();
         await rm(home, { recursive: true, force: true, maxRetries: 5 });

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Plan, ServerRecord } from '../../src/engine/schemas.js';
 import { createCommitTools } from '../../src/tools/commit.js';
+import { createHandoffTools } from '../../src/tools/handoff.js';
 import { createRunTools } from '../../src/tools/run.js';
 import {
   GOAL_CURSOR,
@@ -343,6 +344,58 @@ describe('run_report', () => {
 
     expect(result).toMatchObject({ ok: false, error: { code: 'E_BAD_INPUT' } });
     expect(await storedReports(harness)).toEqual({});
+  });
+});
+
+describe('run_report status 2 needs a stored Handoff', () => {
+  it('refuses a stuck report from a Persona that can hand off when the Run has no stored Handoff', async () => {
+    const harness = await createRunHarness();
+    await writePlan(harness, RUN_KEY, TWO_GOALS);
+    await seedGreenRun(harness);
+
+    const result = await createRunTools(runToolOptions(harness)).run_report(
+      report({ status: 2, summary: 'stuck' }),
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'E_INVALID_TRANSITION', message: expect.stringContaining('Handoff') },
+    });
+    expect(await storedReports(harness)).toEqual({});
+  });
+
+  it('accepts the same stuck report once a Handoff is stored for the Run', async () => {
+    const harness = await createRunHarness();
+    await writePlan(harness, RUN_KEY, TWO_GOALS);
+    await seedGreenRun(harness);
+    await createHandoffTools(runToolOptions(harness)).handoff_create({
+      key: RUN_KEY,
+      run_id: 'R-1',
+      reason: 'stuck',
+      attempts: ['tried the fix'],
+      ask: 'Which module owns this?',
+      constraints: [],
+    });
+
+    const result = await createRunTools(runToolOptions(harness)).run_report(
+      report({ status: 2, summary: 'stuck' }),
+    );
+
+    expect(result).toMatchObject({ ok: true, data: { report: { run_id: 'R-1', status: 2 } } });
+  });
+
+  it('refuses Status Code 2 from a Persona that cannot write a Handoff', async () => {
+    const harness = await createRunHarness();
+    await seedRecord(harness, RUN_KEY, {
+      stage: 'validate',
+      runs: [runOf({ id: 'R-1', stage: 'validate', persona: 'reviewer' })],
+    });
+
+    const result = await createRunTools(runToolOptions(harness)).run_report(
+      report({ status: 2, summary: 'cannot review' }),
+    );
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'E_BAD_INPUT' } });
   });
 });
 

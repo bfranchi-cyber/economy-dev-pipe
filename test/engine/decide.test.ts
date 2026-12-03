@@ -525,3 +525,340 @@ describe('decide', () => {
     });
   });
 });
+
+/** Counts every id the engine asks for, so a test can prove how many Runs a decision allocated. */
+function sequencedInputs(): { inputs: DecideInputs; allocated: () => number } {
+  let count = 0;
+  return {
+    inputs: { now, ids: () => `R-${(count += 1)}`, boot_id: bootId },
+    allocated: () => count,
+  };
+}
+
+function reviewerRun(id: string): Run {
+  return { id, stage: 'validate', persona: 'reviewer', started_at: now, boot_id: bootId };
+}
+
+describe('escalation Persona Run and parallel dispatch', () => {
+  const escalationCursor = {
+    wave: 1,
+    goal: 'G1',
+    phase: 'green' as const,
+    goals: { G1: 'in_progress' as const },
+  };
+
+  it('G-22 approving the escalation Gate issues the escalation Persona Run at escalation_run', () => {
+    const state = StateSchema.parse({ stage: 'escalation', cursor: escalationCursor });
+    const result = decision(state, {
+      type: 'gate_decision',
+      gate: { kind: 'escalation', decision: 'approve' },
+    });
+
+    expect(result).toMatchObject({ row_id: 'G-22', state: { stage: 'escalation_run' } });
+    expect(result.effects).toEqual([
+      { type: 'run_persona', run: issuedRun('escalation_run', 'escalation') },
+    ]);
+    expect(result.state.runs).toEqual({ 'R-next': issuedRun('escalation_run', 'escalation') });
+  });
+
+  it('G-60 a stuck (status 2) escalation Run reopens the escalation Gate and ends that Run', () => {
+    const state = StateSchema.parse({
+      stage: 'escalation_run',
+      cursor: escalationCursor,
+      runs: { 'R-active': activeRun('escalation_run', 'escalation') },
+    });
+    const result = decision(state, { type: 'run_report', run_id: 'R-active', status: 2 });
+
+    expect(result).toMatchObject({ row_id: 'G-60', state: { stage: 'escalation', runs: {} } });
+    expect(result.effects).toEqual([{ type: 'open_gate', kind: 'escalation' }]);
+  });
+
+  it('G-25 resolved from the escalation Run goes to checks and ends that Run', () => {
+    const state = StateSchema.parse({
+      stage: 'escalation_run',
+      cursor: escalationCursor,
+      runs: { 'R-active': activeRun('escalation_run', 'escalation') },
+    });
+    const result = decision(state, { type: 'escalation_result', result: 'resolved' });
+
+    expect(result).toMatchObject({ row_id: 'G-25', state: { stage: 'checks', runs: {} } });
+    expect(result.effects).toEqual([{ type: 'run_tool', tool: 'checks' }]);
+  });
+
+  it('G-26 partial from the escalation Run goes to ask_human and ends that Run', () => {
+    const state = StateSchema.parse({
+      stage: 'escalation_run',
+      cursor: escalationCursor,
+      runs: { 'R-active': activeRun('escalation_run', 'escalation') },
+    });
+    const result = decision(state, { type: 'escalation_result', result: 'partial' });
+
+    expect(result).toMatchObject({ row_id: 'G-26', state: { stage: 'ask_human', runs: {} } });
+    expect(result.effects).toEqual([{ type: 'open_gate', kind: 'ask_human' }]);
+  });
+
+  it('G-27 cannot from the escalation Run goes to ask_human and ends that Run', () => {
+    const state = StateSchema.parse({
+      stage: 'escalation_run',
+      cursor: escalationCursor,
+      runs: { 'R-active': activeRun('escalation_run', 'escalation') },
+    });
+    const result = decision(state, { type: 'escalation_result', result: 'cannot' });
+
+    expect(result).toMatchObject({ row_id: 'G-27', state: { stage: 'ask_human', runs: {} } });
+    expect(result.effects).toEqual([{ type: 'open_gate', kind: 'ask_human' }]);
+  });
+
+  it('G-25 refuses an escalation_result while the escalation Gate, not an escalation Run, is open', () => {
+    const state = StateSchema.parse({ stage: 'escalation', cursor: escalationCursor });
+    const result = decision(state, { type: 'escalation_result', result: 'resolved' });
+
+    expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
+  });
+
+  describe('validate-dispatch', () => {
+    const validateCursor = {
+      wave: 1,
+      goal: 'G2',
+      phase: 'refactor' as const,
+      goals: { G1: 'done' as const, G2: 'done' as const },
+    };
+
+    it('validate-dispatch allocates one fresh Reviewer Run per bundle and returns them as one run_personas effect', () => {
+      const { inputs, allocated } = sequencedInputs();
+      const state = StateSchema.parse({ stage: 'validate', cursor: validateCursor });
+      const result = decide(state, { type: 'validate_dispatch', bundle_count: 2 }, DEFAULT_GRAPH, inputs);
+      const first = { ...reviewerRun('R-1') };
+      const second = { ...reviewerRun('R-2') };
+
+      expect(result.error).toBeUndefined();
+      expect(allocated()).toBe(2);
+      expect(result.effects).toEqual([{ type: 'run_personas', runs: [first, second] }]);
+      expect(result.state.runs).toEqual({ 'R-1': first, 'R-2': second });
+      expect(result.state.stage).toBe('validate');
+    });
+
+    it('validate-dispatch with one bundle issues one ordinary run_persona effect, since run_personas needs two Runs', () => {
+      const { inputs, allocated } = sequencedInputs();
+      const state = StateSchema.parse({ stage: 'validate', cursor: validateCursor });
+      const result = decide(state, { type: 'validate_dispatch', bundle_count: 1 }, DEFAULT_GRAPH, inputs);
+
+      expect(result.error).toBeUndefined();
+      expect(allocated()).toBe(1);
+      expect(result.effects).toEqual([{ type: 'run_persona', run: reviewerRun('R-1') }]);
+      expect(result.state.runs).toEqual({ 'R-1': reviewerRun('R-1') });
+    });
+
+    it('validate-dispatch refuses a second dispatch while a Reviewer Run from the first is still active and allocates nothing', () => {
+      const { inputs, allocated } = sequencedInputs();
+      const state = StateSchema.parse({
+        stage: 'validate',
+        cursor: validateCursor,
+        runs: { 'R-active': reviewerRun('R-active') },
+      });
+      const result = decide(state, { type: 'validate_dispatch', bundle_count: 2 }, DEFAULT_GRAPH, inputs);
+
+      expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
+      expect(allocated()).toBe(0);
+    });
+
+    it('validate-dispatch refuses any Stage other than validate and allocates nothing', () => {
+      const { inputs, allocated } = sequencedInputs();
+      const state = StateSchema.parse({ stage: 'trace' });
+      const result = decide(state, { type: 'validate_dispatch', bundle_count: 2 }, DEFAULT_GRAPH, inputs);
+
+      expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
+      expect(allocated()).toBe(0);
+    });
+  });
+
+  describe('synthesize-dispatch', () => {
+    it('synthesize-dispatch allocates exactly one Synthesizer Run once every Reviewer Run has left State', () => {
+      const { inputs, allocated } = sequencedInputs();
+      const state = StateSchema.parse({ stage: 'validate' });
+      const result = decide(state, { type: 'synthesize_dispatch' }, DEFAULT_GRAPH, inputs);
+      const synthesizer = {
+        id: 'R-1',
+        stage: 'validate',
+        persona: 'synthesizer',
+        started_at: now,
+        boot_id: bootId,
+      };
+
+      expect(result.error).toBeUndefined();
+      expect(allocated()).toBe(1);
+      expect(result.effects).toEqual([{ type: 'run_persona', run: synthesizer }]);
+      expect(result.state.runs).toEqual({ 'R-1': synthesizer });
+    });
+
+    it('synthesize-dispatch refuses while a Reviewer Run is still in State, and allocates nothing', () => {
+      const { inputs, allocated } = sequencedInputs();
+      const state = StateSchema.parse({
+        stage: 'validate',
+        runs: { 'R-active': reviewerRun('R-active') },
+      });
+      const result = decide(state, { type: 'synthesize_dispatch' }, DEFAULT_GRAPH, inputs);
+
+      expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
+      expect(allocated()).toBe(0);
+    });
+
+    it('synthesize-dispatch refuses a second Synthesizer while one is still active', () => {
+      const { inputs, allocated } = sequencedInputs();
+      const synthesizer: Run = {
+        id: 'R-active',
+        stage: 'validate',
+        persona: 'synthesizer',
+        boot_id: bootId,
+      };
+      const state = StateSchema.parse({ stage: 'validate', runs: { 'R-active': synthesizer } });
+      const result = decide(state, { type: 'synthesize_dispatch' }, DEFAULT_GRAPH, inputs);
+
+      expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
+      expect(allocated()).toBe(0);
+    });
+  });
+});
+
+describe('G-59 Red-phase escalation routing and reviewer_report', () => {
+  const redCursor = {
+    wave: 1,
+    goal: 'G1',
+    phase: 'red' as const,
+    goals: { G1: 'in_progress' as const },
+  };
+
+  it('G-59 routes a resolved Red-phase escalation back to triage, marking the Goal checked', () => {
+    const state = StateSchema.parse({
+      stage: 'escalation_run',
+      cursor: redCursor,
+      runs: { 'R-active': activeRun('escalation_run', 'escalation') },
+    });
+    const result = decision(state, { type: 'escalation_result', result: 'resolved' });
+
+    expect(result).toMatchObject({
+      row_id: 'G-59',
+      state: {
+        stage: 'implement:triage',
+        cursor: { goal: 'G1', phase: 'triage', goals: { G1: 'checked' } },
+        runs: {},
+      },
+    });
+    expect(result.effects).toEqual([{ type: 'run_tool', tool: 'implement:triage' }]);
+  });
+
+  it('G-59 routes a resolved Triage-phase escalation back to triage too, marking the Goal checked', () => {
+    const state = StateSchema.parse({
+      stage: 'escalation_run',
+      cursor: { ...redCursor, phase: 'triage' as const },
+      runs: { 'R-active': activeRun('escalation_run', 'escalation') },
+    });
+    const result = decision(state, { type: 'escalation_result', result: 'resolved' });
+
+    expect(result).toMatchObject({
+      row_id: 'G-59',
+      state: {
+        stage: 'implement:triage',
+        cursor: { goal: 'G1', phase: 'triage', goals: { G1: 'checked' } },
+        runs: {},
+      },
+    });
+    expect(result.effects).toEqual([{ type: 'run_tool', tool: 'implement:triage' }]);
+  });
+
+  describe('reviewer_report', () => {
+    const reviewerA = reviewerRun('R-A');
+    const reviewerB = reviewerRun('R-B');
+
+    it('removes only the reported Reviewer Run, leaves its sibling active, and returns no effect', () => {
+      const state = StateSchema.parse({
+        stage: 'validate',
+        runs: { 'R-A': reviewerA, 'R-B': reviewerB },
+      });
+      const result = decision(state, { type: 'reviewer_report', run_id: 'R-A', status: 0 });
+
+      expect(result.error).toBeUndefined();
+      expect(result.effects).toEqual([]);
+      expect(result.state.stage).toBe('validate');
+      expect(result.state.runs).toEqual({ 'R-B': reviewerB });
+    });
+
+    it('treats a failed Reviewer report (status 1) as reported: its Run leaves State and no failure is counted', () => {
+      const state = StateSchema.parse({
+        stage: 'validate',
+        runs: { 'R-A': reviewerA, 'R-B': reviewerB },
+      });
+      const result = decision(state, { type: 'reviewer_report', run_id: 'R-A', status: 1 });
+
+      expect(result.error).toBeUndefined();
+      expect(result.state.runs).toEqual({ 'R-B': reviewerB });
+      expect(result.state.last_failure_signature).toBeUndefined();
+    });
+
+    it('refuses a report whose run_id is not an active Run, leaving State unchanged', () => {
+      const state = StateSchema.parse({ stage: 'validate', runs: { 'R-A': reviewerA } });
+      const result = decision(state, { type: 'reviewer_report', run_id: 'R-9', status: 0 });
+
+      expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
+    });
+
+    it('refuses a report naming a Run that is not a Reviewer at validate', () => {
+      const synthesizer: Run = {
+        id: 'R-S',
+        stage: 'validate',
+        persona: 'synthesizer',
+        boot_id: bootId,
+      };
+      const state = StateSchema.parse({ stage: 'validate', runs: { 'R-S': synthesizer } });
+      const result = decision(state, { type: 'reviewer_report', run_id: 'R-S', status: 0 });
+
+      expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
+    });
+
+    it('refuses a reviewer_report outside the validate Stage', () => {
+      const state = StateSchema.parse({ stage: 'trace', runs: { 'R-A': reviewerA } });
+      const result = decision(state, { type: 'reviewer_report', run_id: 'R-A', status: 0 });
+
+      expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
+    });
+
+    it('lets synthesize-dispatch fire once both Reviewers have reported, and not before', () => {
+      const { inputs, allocated } = sequencedInputs();
+      const state = StateSchema.parse({ stage: 'validate', runs: { 'R-A': reviewerA, 'R-B': reviewerB } });
+      const firstReported = decide(
+        state,
+        { type: 'reviewer_report', run_id: 'R-A', status: 0 },
+        DEFAULT_GRAPH,
+        inputs,
+      );
+      const premature = decide(
+        firstReported.state,
+        { type: 'synthesize_dispatch' },
+        DEFAULT_GRAPH,
+        inputs,
+      );
+      const bothReported = decide(
+        firstReported.state,
+        { type: 'reviewer_report', run_id: 'R-B', status: 0 },
+        DEFAULT_GRAPH,
+        inputs,
+      );
+      const synthesized = decide(
+        bothReported.state,
+        { type: 'synthesize_dispatch' },
+        DEFAULT_GRAPH,
+        inputs,
+      );
+
+      expect(premature.error?.code).toBe('E_INVALID_TRANSITION');
+      expect(synthesized.error).toBeUndefined();
+      expect(synthesized.effects).toEqual([
+        {
+          type: 'run_persona',
+          run: { id: 'R-1', stage: 'validate', persona: 'synthesizer', started_at: now, boot_id: bootId },
+        },
+      ]);
+      expect(allocated()).toBe(1);
+    });
+  });
+});

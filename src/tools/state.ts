@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { decide } from '../engine/decide.js';
 import { raiseAskHuman } from '../engine/ask-human.js';
@@ -19,6 +18,7 @@ import {
   type ToolEnvelope,
 } from '../engine/schemas.js';
 import {
+  discardRefName,
   executeGitEffect,
   GitEffectError,
   pinCapture,
@@ -45,6 +45,7 @@ import { FAKE_TICKET_KEY, isFakeTicket } from './fake-ticket.js';
 import { ok } from './envelope.js';
 import { isChainedStage, runChainedStage, type StageRunners } from './chain.js';
 import { checkFrozen, reopenStageForChanges } from './freeze.js';
+import { validateStep, type ValidateContext } from './validate.js';
 import {
   ACKNOWLEDGED_SNAPSHOT,
   BASELINE_SNAPSHOT,
@@ -56,6 +57,7 @@ import {
   failureEnvelope,
   hasRunId,
   loadSettings,
+  newRunId,
   startSnapshotKey,
   unwrapGit,
 } from './tool-support.js';
@@ -205,7 +207,7 @@ function completedGateRun(state: State, runId: string, status: StatusCode): Stat
 export function createStateTools(options: StateToolsOptions) {
   const support = createToolSupport(options);
   const now = options.now ?? (() => new Date().toISOString());
-  const ids = options.ids ?? (() => `R-${randomUUID()}`);
+  const ids = options.ids ?? newRunId;
   const workspaceRoot = options.workspaceRoot ?? process.cwd();
   const repo = options.repo;
   const pathsForTicket = (key: string) => getRepoPaths(options.home, options.repoId, key);
@@ -223,6 +225,19 @@ export function createStateTools(options: StateToolsOptions) {
 
   const commitOrFail = support.commitRecord;
   const logToolCall = support.logToolCall;
+  /** The validate Stage's context; without a repository (FAKE-1) the Stage is never reached. */
+  const validateContext: ValidateContext | undefined =
+    repo === undefined
+      ? undefined
+      : {
+          root: workspaceRoot,
+          home: options.home,
+          repoId: options.repoId,
+          repo,
+          bootId: options.bootId,
+          now,
+          ids,
+        };
 
   /**
    * Before a transition, re-checks the Approved Versions and the config digest. A mismatch raises
@@ -344,6 +359,30 @@ export function createStateTools(options: StateToolsOptions) {
   }
 
   /**
+   * Serves the Runs a validate step hands out: each is served (its start Snapshot pinned) in order, and one
+   * directive names them all. An unattributed change stops the step with its Ask Human directive instead.
+   */
+  async function serveValidateRuns(
+    key: string,
+    record: ServerRecord,
+    runs: readonly Run[],
+  ): Promise<{ record: ServerRecord; effect: Effect }> {
+    let current = record;
+    for (const run of runs) {
+      const served = await serveRun(key, current, run);
+      if (served.effect.type !== 'run_persona') return served;
+      current = served.record;
+    }
+    const [only] = runs;
+    const effect = EffectSchema.parse(
+      runs.length === 1 && only !== undefined
+        ? { type: 'run_persona', run: only }
+        : { type: 'run_personas', runs },
+    );
+    return { record: current, effect };
+  }
+
+  /**
    * Before the spec or plan Gate opens, an unattributed change raises Ask Human and the Gate stays
    * closed (FR-41). Returns true when it raised.
    */
@@ -405,7 +444,7 @@ export function createStateTools(options: StateToolsOptions) {
       const paths = unwrapGit(await diffSnapshots(repo, start.id, current.id));
       requests.push({
         kind: 'discard_ref',
-        payload: { run_id: run.id, tree: current.id, ref: `refs/agentflow/${key}/${run.id}` },
+        payload: { run_id: run.id, tree: current.id, ref: discardRefName(key, run.id) },
       });
       requests.push({
         kind: 'restore_snapshot',
@@ -563,6 +602,33 @@ export function createStateTools(options: StateToolsOptions) {
         return ok(frozen.effect);
       }
       const state = StateSchema.parse(record.state);
+      // The validate Stage dispatches and hands out its parallel Runs itself, so a Ticket there never falls through.
+      if (state.stage === 'validate' && validateContext !== undefined) {
+        const step = await validateStep(validateContext, key, record);
+        const issued: ServerRecord = {
+          ...record,
+          state: step.state,
+          review_bundles: step.review_bundles ?? record.review_bundles,
+          ...(step.synthesizer_attempts === undefined
+            ? {}
+            : { synthesizer_attempts: step.synthesizer_attempts }),
+        };
+        if (step.runs.length === 0) {
+          // A checkpoint raised Ask Human and no Run is left to serve: the Ticket's directive is that Gate.
+          await commitOrFail(key, {
+            ...issued,
+            memlog_entries: await memlogEntryCount(pathsForTicket(key).memlog),
+          });
+          const gate = nextEffect(step.state);
+          return gate ? ok(gate) : errorResult('E_INVALID_TRANSITION', 'No effect is available.');
+        }
+        const served = await serveValidateRuns(key, issued, step.runs);
+        await commitOrFail(key, {
+          ...served.record,
+          memlog_entries: await memlogEntryCount(pathsForTicket(key).memlog),
+        });
+        return ok(served.effect);
+      }
       const active = activeRunOf(state);
       if (active) {
         const served = await serveRun(key, record, active);

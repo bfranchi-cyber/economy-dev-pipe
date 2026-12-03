@@ -37,7 +37,7 @@ import {
   type ReportCounters,
   type ReportFailure,
 } from '../run/test-report.js';
-import { readFile } from 'node:fs/promises';
+import { readMemlog } from '../store/append-log.js';
 import { isMissingFile } from '../store/fs-error.js';
 import { composeFramework } from '../workspace/personas.js';
 import { readDocument } from '../workspace/documents.js';
@@ -49,6 +49,24 @@ import { buildBundle, type BuiltBundle, type BundleInputs } from '../bundles/bui
 import { presentBounded, untrustedBlock } from '../bundles/present.js';
 import { ok } from './envelope.js';
 import { readCurrentPlan } from './doc.js';
+import { storedHandoffFor } from './handoff.js';
+import {
+  ESCALATION_PERSONA,
+  ESCALATION_STAGE,
+  escalationHandoffText,
+  reportEscalationRun,
+  reportFailedEscalation,
+  type EscalationReportContext,
+} from './escalation.js';
+import {
+  REVIEWER_PERSONA,
+  SYNTHESIZER_PERSONA,
+  reportValidateRun,
+  reviewBundleTextOf,
+  reviewTokenBudget,
+  reviewerResultsText,
+  type ValidateContext,
+} from './validate.js';
 import {
   LAST_END_SNAPSHOT,
   ToolFailure,
@@ -56,6 +74,7 @@ import {
   createToolSupport,
   endSnapshotKey,
   loadSettings,
+  newRunId,
   startSnapshotKey,
   requireCurrentGoal,
   runCall,
@@ -115,6 +134,8 @@ export interface RunToolsOptions extends ToolSupportOptions {
   repo: Repo;
   /** The workspace whose settings, personas and Current Plan are read. */
   workspaceRoot: string;
+  /** The Run id source the validate Stage's dispatches use; the server's random ids when absent. */
+  ids?: () => string;
 }
 
 export interface RunFailureOutput {
@@ -158,8 +179,29 @@ export interface ChecksOutput {
 export function createRunTools(options: RunToolsOptions) {
   const { repo, workspaceRoot: root, fileLayer } = options;
   const now = options.now ?? (() => new Date().toISOString());
+  const ids = options.ids ?? newRunId;
   const support = createToolSupport(options);
   const guard: RunGuard = { root, bootId: options.bootId };
+  const validateContext: ValidateContext = {
+    root,
+    home: options.home,
+    repoId: options.repoId,
+    repo,
+    bootId: options.bootId,
+    now,
+    ids,
+    fileLayer,
+  };
+  const escalationContext: EscalationReportContext = {
+    root,
+    repo,
+    home: options.home,
+    repoId: options.repoId,
+    bootId: options.bootId,
+    now,
+    ids,
+    fileLayer,
+  };
 
   /**
    * The commit facts of a successful Run, from the server alone: the commit commit_prepare recorded and
@@ -245,15 +287,60 @@ export function createRunTools(options: RunToolsOptions) {
       body: async (parsed: RunReportInput, authority: RunAuthority, record) => {
         const candidate = reportCandidate(parsed, authority);
         if (authority.report !== undefined) return replayOrRefuse(authority.report, candidate);
-        if (parsed.result?.goal !== undefined) requireCurrentGoal(record, parsed.result.goal);
+        if (parsed.result && 'goal' in parsed.result && parsed.result.goal !== undefined) {
+          requireCurrentGoal(record, parsed.result.goal);
+        }
         if (parsed.status === 0 && parsed.result === undefined) {
           throw new ToolFailure('E_BAD_INPUT', 'A successful Run must report its result.');
+        }
+        // A Persona that can hand off must store its Handoff before it reports stuck (FR-24).
+        if (
+          parsed.status === 2 &&
+          authority.persona.tools.includes('handoff_create') &&
+          storedHandoffFor(record, authority.runId) === undefined
+        ) {
+          throw new ToolFailure(
+            'E_INVALID_TRANSITION',
+            `Run ${authority.runId} has no stored Handoff; call handoff_create before reporting status 2.`,
+          );
+        }
+        // A read-only validate Persona cannot hand off: its uncertainty is a partial or missing verdict (FR-22, FR-23).
+        if (authority.stage === 'validate' && parsed.status === 2) {
+          throw new ToolFailure(
+            'E_BAD_INPUT',
+            'Reviewer/Synthesizer cannot report Status Code 2; express uncertainty as a partial or missing verdict instead.',
+          );
+        }
+        // A validate Persona's status 0 or 1 report is concluded here, not through the Stage Graph (FR-22, FR-23).
+        if (authority.stage === 'validate') {
+          const report = parseReport(candidate);
+          await support.commitRecord(
+            parsed.key,
+            await reportValidateRun(validateContext, parsed.key, record, report),
+          );
+          return ok({ report });
         }
         const facts =
           parsed.status === 0 && requiresCommit(authority.stage)
             ? await serverFacts(authority.runId, record)
             : undefined;
         const report = parseReport({ ...candidate, ...facts });
+        // An escalation's successful report is concluded here: its result is the Stage Graph's escalation_result (FR-25).
+        if (authority.stage === ESCALATION_STAGE && parsed.status === 0) {
+          await support.commitRecord(
+            parsed.key,
+            await reportEscalationRun(escalationContext, parsed.key, record, report),
+          );
+          return ok({ report });
+        }
+        // A failed escalation Run is counted and relaunched or escalated to a checkpoint in the tool layer (FR-25).
+        if (authority.stage === ESCALATION_STAGE && parsed.status === 1) {
+          await support.commitRecord(
+            parsed.key,
+            await reportFailedEscalation(escalationContext, parsed.key, record, report),
+          );
+          return ok({ report });
+        }
         await support.commitRecord(parsed.key, {
           ...record,
           run_reports: { ...record.run_reports, [report.run_id]: report },
@@ -269,15 +356,46 @@ export function createRunTools(options: RunToolsOptions) {
       schema: RunKeyInputSchema,
       body: async (parsed, authority, record) => {
         const framework = unwrapEnvelope(composeFramework(authority.config, authority.persona.id));
+        const reviewing =
+          authority.persona.id === REVIEWER_PERSONA || authority.persona.id === SYNTHESIZER_PERSONA;
         return buildBundle({
           persona: authority.persona,
           phase: phaseOf(authority.stage),
           framework,
-          inputs: await bundleInputs(parsed.key, record),
-          workBudgetTokens: WORK_SLOT_TOKENS,
+          inputs: {
+            ...(await bundleInputs(parsed.key, record)),
+            ...(await validateInputs(authority.persona.id, parsed.key, record, authority.runId)),
+            ...escalationInputs(authority, record),
+          },
+          workBudgetTokens: reviewing ? await reviewTokenBudget(root) : WORK_SLOT_TOKENS,
         });
       },
     });
+  }
+
+  /** The slot only the escalation Persona reads: the stored Handoff of the stuck Run it resolves (FR-25). */
+  function escalationInputs(authority: RunAuthority, record: ServerRecord): BundleInputs {
+    if (authority.persona.id !== ESCALATION_PERSONA) return {};
+    const handoff = escalationHandoffText(
+      record,
+      authority.persona,
+      authority.config.basePrompt.path,
+    );
+    return handoff === undefined ? {} : { handoff };
+  }
+
+  /** The slots only validate's Personas read: a Reviewer's own Review Bundle, and the Synthesizer's Reviewer results. */
+  async function validateInputs(
+    persona: string,
+    key: string,
+    record: ServerRecord,
+    runId: string,
+  ): Promise<BundleInputs> {
+    if (persona === REVIEWER_PERSONA) {
+      return { reviewBundle: await reviewBundleTextOf(validateContext, key, record, runId) };
+    }
+    if (persona === SYNTHESIZER_PERSONA) return { reviewerResults: reviewerResultsText(record) };
+    return {};
   }
 
   /** The inputs a Persona's bundle is built from: the current Goal section only, never the whole Plan. */
@@ -314,14 +432,9 @@ export function createRunTools(options: RunToolsOptions) {
 
   /** The Ticket's Memlog tail: the decisions made so far, most recent last. */
   async function readOptionalMemlog(key: string): Promise<string[] | undefined> {
-    try {
-      const text = await readFile(getRepoPaths(options.home, options.repoId, key).memlog, 'utf8');
-      const lines = text.split('\n').filter((line) => line.trim().length > 0);
-      return lines.length === 0 ? undefined : lines.slice(-MEMLOG_TAIL_LINES);
-    } catch (error) {
-      if (isMissingFile(error)) return undefined;
-      throw error;
-    }
+    const text = await readMemlog(getRepoPaths(options.home, options.repoId, key).memlog);
+    const lines = text.split('\n').filter((line) => line.trim().length > 0);
+    return lines.length === 0 ? undefined : lines.slice(-MEMLOG_TAIL_LINES);
   }
 
   async function currentGoalSection(

@@ -14,6 +14,8 @@ export interface BundleInputs {
   readonly testOutput?: string;
   readonly changedFiles?: string;
   readonly reviewBundle?: string;
+  /** Every Reviewer result with the Goal it covers, rendered by the caller; the Synthesizer's only work input. */
+  readonly reviewerResults?: string;
   readonly projectContext?: string;
   readonly preferencesPitfalls?: readonly string[];
   readonly memlog?: readonly string[];
@@ -63,6 +65,7 @@ const HEADINGS: Readonly<Record<SectionSource, string>> = {
   testOutput: 'Test output',
   changedFiles: 'Changed files',
   reviewBundle: 'Review bundle',
+  reviewerResults: 'Reviewer results',
   projectContext: 'Project context',
   preferencesPitfalls: 'Preferences and pitfalls',
   memlog: 'Memlog',
@@ -76,6 +79,7 @@ const UNTRUSTED: ReadonlySet<WorkSource> = new Set([
   'testOutput',
   'changedFiles',
   'reviewBundle',
+  'reviewerResults',
 ]);
 
 /** Absent entries mean "no history yet", not a missing input. */
@@ -179,7 +183,7 @@ function renderProjectContext(text: string): Rendered {
 }
 
 /** Drops the oldest entries until the slice fits; a single oversized entry is then cut from the head. */
-function renderEntries(
+export function renderEntries(
   source: 'memlog' | 'preferencesPitfalls',
   entries: readonly string[],
 ): Rendered {

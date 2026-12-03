@@ -29,6 +29,8 @@ export function sourceStage(row: GraphRow): State['stage'] {
 }
 
 function goalPhaseOf(row: GraphRow, stage: Stage): GoalPhase {
+  // G-59 is the Red-phase escalation: its cursor serves the Red Goal Phase.
+  if (row.id === 'G-59') return 'red';
   if (stage.startsWith('implement:'))
     return GoalPhaseSchema.parse(stage.slice('implement:'.length));
   return row.condition.startsWith('after_refactor') ? 'refactor' : 'green';
@@ -118,7 +120,10 @@ export function makeEvent(row: GraphRow): Event {
     case 'check_result':
       return { type: 'check_result', result: row.condition.includes('fail') ? 'fail' : 'pass' };
     case 'escalation_result':
-      return { type: 'escalation_result', result: row.condition } as Event;
+      return {
+        type: 'escalation_result',
+        result: row.condition === 'resolved_before_green' ? 'resolved' : row.condition,
+      } as Event;
     case 'trace_result':
       return {
         type: 'trace_result',

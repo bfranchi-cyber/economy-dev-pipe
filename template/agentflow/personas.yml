@@ -70,7 +70,7 @@ personas:
   synthesizer:
     prompt: prompts/synthesizer.md
     default: medium
-    tools: [bundle_get, ask_human, run_report]
+    tools: [bundle_get, run_report]
   walkthrough:
     prompt: prompts/walkthrough.md
     default: cheap
@@ -83,4 +83,15 @@ personas:
     prompt: prompts/escalation.md
     default: high
     tools:
-      [bundle_get, edit, read, search, run_tests, run_checks, commit_prepare, ask_human, run_report]
+      [
+        bundle_get,
+        edit,
+        read,
+        search,
+        run_tests,
+        run_checks,
+        commit_prepare,
+        handoff_create,
+        ask_human,
+        run_report,
+      ]
