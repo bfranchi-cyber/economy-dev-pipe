@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ServerRecord } from '../../src/engine/schemas.js';
-import { claimBoot, createBootId, isStaleRun } from '../../src/store/boot.js';
+import { claimBoot, createBootId, isStaleRun, previousBootRuns } from '../../src/store/boot.js';
 import { commitRecord, loadRecord } from '../../src/store/record.js';
 import { makeRecord } from './record-fixtures.js';
 
@@ -37,7 +37,7 @@ describe('server boot identity', () => {
   it('stamps a record with the new boot id and keeps its State and pending journal', () => {
     const record: ServerRecord = {
       ...makeRecord({ boot_id: 'boot-before' }),
-      state: { stage: 'plan', waits: [] },
+      state: { stage: 'plan', waits: [], runs: {} },
       pending: [{ kind: 'push', key: 'E-1', done: false }],
     };
 
@@ -75,5 +75,31 @@ describe('server boot identity', () => {
 
     expect(isStaleRun(record, { boot_id: 'boot-before' })).toBe(false);
     expect(isStaleRun(record, { boot_id: 'boot-old' })).toBe(true);
+  });
+
+  it('lists only the Runs an earlier boot issued, judged by each Run own boot identity', () => {
+    const record = makeRecord({
+      boot_id: 'boot-now',
+      state: {
+        stage: 'implement:green',
+        waits: [],
+        runs: {
+          'R-old': {
+            id: 'R-old',
+            stage: 'implement:green',
+            persona: 'implementer',
+            boot_id: 'boot-before',
+          },
+          'R-new': {
+            id: 'R-new',
+            stage: 'implement:green',
+            persona: 'implementer',
+            boot_id: 'boot-now',
+          },
+        },
+      },
+    });
+
+    expect(previousBootRuns(record).map((run) => run.id)).toEqual(['R-old']);
   });
 });

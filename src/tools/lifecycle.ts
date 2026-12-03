@@ -47,11 +47,16 @@ function view(record: ServerRecord, gateRecord: GateRecord): GateDecisionView {
   return { state: record.state, gate_record: gateRecord };
 }
 
-/** A fresh Run for a persona-owned Stage; the stop request cleared the old one. */
-function reissuedRun(stage: Stage, ids: () => string, now: () => string): Run | undefined {
+/** A fresh Run for a persona-owned Stage, issued by this boot; the stop request cleared the old one. */
+function reissuedRun(
+  stage: Stage,
+  ids: () => string,
+  now: () => string,
+  bootId: string,
+): Run | undefined {
   const definition = DEFAULT_GRAPH.stages[stage];
   if (definition.owner !== 'persona' || !definition.persona) return undefined;
-  return { id: ids(), stage, persona: definition.persona, started_at: now() };
+  return { id: ids(), stage, persona: definition.persona, started_at: now(), boot_id: bootId };
 }
 
 function keyOf(input: unknown): string | undefined {
@@ -69,7 +74,7 @@ function keyOf(input: unknown): string | undefined {
  * gate tools returned here wrap B4's, so the decision's side effects run right after it is committed.
  */
 export function createLifecycleTools(context: TicketContext) {
-  const { home, repoId, support, gate, now, ids, fileLayer } = context;
+  const { home, repoId, bootId, support, gate, now, ids, fileLayer } = context;
   const memlogOf = (key: string) => getRepoPaths(home, repoId, key).memlog;
 
   /** Commits a State, appending one Memlog entry first when given, and records the Memlog count. */
@@ -95,7 +100,11 @@ export function createLifecycleTools(context: TicketContext) {
     event: Event,
     label: string,
   ): { state: State; rowId: string } {
-    const decision: Decision = decide(record.state, event, DEFAULT_GRAPH, { now: now(), ids });
+    const decision: Decision = decide(record.state, event, DEFAULT_GRAPH, {
+      now: now(),
+      ids,
+      boot_id: bootId,
+    });
     if (decision.error || !decision.row_id) {
       throw new ToolFailure(
         decision.error?.code ?? 'E_INVALID_TRANSITION',
@@ -144,18 +153,25 @@ export function createLifecycleTools(context: TicketContext) {
     return view(stopped, gateRecord);
   }
 
-  /** A rejected stop returns the Ticket to its Stage; a persona Stage gets a fresh Run, as the old one was cleared. */
+  /**
+   * A rejected stop returns the Ticket to its Stage. A persona Stage gets a fresh Run, as the old one was
+   * cleared; when the rejected decision already issued that Run, it is kept and nothing is issued twice.
+   */
   async function settleStopRejected(
     key: string,
     record: ServerRecord,
     gateRecord: GateRecord,
   ): Promise<GateDecisionView> {
-    const run = reissuedRun(record.state.stage, ids, now);
+    const stageHasRun = Object.values(record.state.runs).some(
+      (active) => active.stage === record.state.stage,
+    );
+    if (stageHasRun) return view(record, gateRecord);
+    const run = reissuedRun(record.state.stage, ids, now, bootId);
     if (!run) return view(record, gateRecord);
     const resumed = await commitState(
       key,
       record,
-      { ...record.state, run },
+      { ...record.state, runs: { ...record.state.runs, [run.id]: run } },
       { row_id: 'G-56', message: `Stop of ${key} rejected; Run ${run.id} re-issued.` },
     );
     return view(resumed, gateRecord);

@@ -10,11 +10,19 @@ import { repoId as calculateRepoId } from '../src/workspace/repo-id.js';
 import {
   AskHumanReasonSchema,
   GateDecisionSchema,
+  RunResultSchema,
+  StatusCodeSchema,
   TicketKeySchema,
 } from '../src/engine/schemas.js';
 import { confirmDescriptor } from '../src/gates/channel.js';
+import { createRepo } from '../src/git/repo.js';
 import { createJiraSource } from '../src/remote/jira.js';
 import { createDocTools } from '../src/tools/doc.js';
+import {
+  PERSONA_ASK_HUMAN_REASONS,
+  createPersonaAskHumanTool,
+} from '../src/tools/persona-ask-human.js';
+import { createRunTools } from '../src/tools/run.js';
 import { createTicketTools } from '../src/tools/ticket.js';
 import { repoLockPath } from '../src/workspace/paths.js';
 
@@ -84,6 +92,63 @@ async function main(): Promise<void> {
     },
   });
   const docTools = createDocTools({ home, repoId: storageRepoId, bootId, workspaceRoot: cwd });
+  const askHumanTool = createPersonaAskHumanTool({
+    home,
+    repoId: storageRepoId,
+    bootId,
+    workspaceRoot: cwd,
+  });
+  // The Run tools share the Persona authorization of every Persona call; triage and trace are server-only.
+  const runTools = createRunTools({
+    home,
+    repoId: storageRepoId,
+    bootId,
+    workspaceRoot: cwd,
+    repo: createRepo(cwd),
+  });
+  server.registerTool(
+    'run_report',
+    {
+      description:
+        'Store the Run Report of the active Run: its status and result are checked, and a successful Run is attested by its commit (Persona-only).',
+      inputSchema: {
+        key: z.string().min(1),
+        run_id: z.string().min(1),
+        status: StatusCodeSchema,
+        summary: z.string().optional(),
+        reason: z.string().optional(),
+        failure: z.unknown().optional(),
+        result: RunResultSchema.optional(),
+      },
+    },
+    async (input) => textResult(await runTools.run_report(input)),
+  );
+  server.registerTool(
+    'bundle_get',
+    {
+      description: 'Get the budgeted, redacted Input Bundle of the active Run (Persona-only).',
+      inputSchema: { key: z.string().min(1), run_id: z.string().min(1) },
+    },
+    async (input) => textResult(await runTools.bundle_get(input)),
+  );
+  server.registerTool(
+    'run_tests',
+    {
+      description:
+        'Run the configured test runner for the active Run and return its bounded results (Persona-only).',
+      inputSchema: { key: z.string().min(1), run_id: z.string().min(1) },
+    },
+    async (input) => textResult(await runTools.run_tests(input)),
+  );
+  server.registerTool(
+    'run_checks',
+    {
+      description:
+        'Run the configured Checks for the active Run and return their bounded results (Persona-only).',
+      inputSchema: { key: z.string().min(1), run_id: z.string().min(1) },
+    },
+    async (input) => textResult(await runTools.run_checks(input)),
+  );
   server.registerTool(
     'start_ticket',
     {
@@ -138,24 +203,31 @@ async function main(): Promise<void> {
   server.registerTool(
     'state_advance',
     {
-      description: 'Report a Run result and advance Ticket State.',
+      description:
+        'Apply a stored Run Report to Ticket State, by the Run id it reports (Conductor-only).',
       inputSchema: {
         key: z.string(),
-        run: z
-          .object({
-            id: z.string(),
-            stage: z.string(),
-            persona: z.string(),
-            started_at: z.string().optional(),
-          })
-          .optional(),
+        report_run_id: z.string().min(1),
+        missing_report: z.literal(true).optional(),
+        // Declared only so a Persona-shaped call reaches the handler and is refused as Conductor-only.
         run_id: z.string().optional(),
-        status: z.union([z.literal(0), z.literal(1), z.literal(2)]),
-        summary: z.string().optional(),
-        reason: z.string().optional(),
       },
     },
     async (input) => textResult(await ticketTools.state_advance(input)),
+  );
+  server.registerTool(
+    'ask_human',
+    {
+      description:
+        'Store the Run failure with its reason and evidence, and ask the human (Persona-only).',
+      inputSchema: {
+        key: z.string(),
+        run_id: z.string().min(1),
+        reason: z.enum(PERSONA_ASK_HUMAN_REASONS),
+        evidence: z.string().min(1),
+      },
+    },
+    async (input) => textResult(await askHumanTool(input)),
   );
   server.registerTool(
     'gate_request',

@@ -1,15 +1,145 @@
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
 import { fail, ok, type ToolEnvelope } from '../engine/schemas.js';
-import { isMissingFile } from '../store/fs-error.js';
+import { firstLine, readAgentflowFile } from './agentflow-file.js';
 
-/** The settings the Ticket intake and git tools read. Later Bolts extend this shape. */
+export const RUNNER_KINDS = ['vitest'] as const;
+export const CHECK_KINDS = ['lint', 'typecheck', 'format', 'test'] as const;
+export type CheckKind = (typeof CHECK_KINDS)[number];
+
+/** The test runner the server invokes; the runner appends its own JSON reporter flags. */
+export interface RunnerConfig {
+  readonly kind: (typeof RUNNER_KINDS)[number];
+  readonly version: string;
+  readonly argv: readonly string[];
+  readonly timeout_seconds: number;
+}
+
+/** One configured Check command, run as argv with no shell. */
+export interface CheckConfig {
+  readonly id: string;
+  readonly kind: CheckKind;
+  readonly argv: readonly string[];
+}
+
+/** The settings the Ticket, Git, Run and Check tools read. Later Bolts extend this shape. */
 export interface AgentflowConfig {
   jira: { jql: string };
   git: { base: string; protected: string[] };
+  checkpoint: { n: number };
+  failures: { max: number };
+  /** Absent until configured; the tools that need it refuse with E_CONFIG_INVALID. */
+  runner?: RunnerConfig;
+  /** Absent until configured; the tools that need it refuse with E_CONFIG_INVALID. */
+  checks?: CheckConfig[];
+  /** Tier name to model ids. A layer replaces a tier's whole list; lists are never concatenated. */
+  tiers: Record<string, string[]>;
+  /** Persona id to Tier name, overriding the Tier that personas.yml gives that Persona. */
+  persona_tiers: Record<string, string>;
 }
+
+/** The tier overrides the config layers contribute; `resolveTierModels` applies them over personas.yml. */
+export type TierSettings = Pick<AgentflowConfig, 'tiers' | 'persona_tiers'>;
+
+const POSITIVE_INTEGER = z.number().int().positive();
+
+/** Flags that would change what the runner reports or where it writes; the server controls those. */
+const RESERVED_FLAGS: readonly string[] = [
+  '--watch',
+  '--watchAll',
+  '-w',
+  '--reporter',
+  '--outputFile',
+  '--output-file',
+];
+
+/**
+ * Shell programs that would interpret argv as a script. Denied by name, after stripping any directory
+ * and `.exe`. This is a denylist on purpose: the set of programs a project may run is not closed here.
+ * Resolving package-manager shims (npm, npx) is the runner's job, not config's.
+ */
+const SHELL_EXECUTABLES: ReadonlySet<string> = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'fish',
+  'csh',
+  'tcsh',
+  'cmd',
+  'powershell',
+  'pwsh',
+]);
+
+function isReservedFlag(arg: string): boolean {
+  return RESERVED_FLAGS.some(
+    (flag) => arg === flag || (flag.startsWith('--') && arg.startsWith(`${flag}=`)),
+  );
+}
+
+function isShellExecutable(executable: string): boolean {
+  const base = executable.split(/[\\/]/).pop() ?? '';
+  return SHELL_EXECUTABLES.has(base.toLowerCase().replace(/\.exe$/, ''));
+}
+
+/** A direct program and its arguments, run without a shell. */
+const ArgvSchema = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .max(500)
+      .regex(/^[^\r\n\0]*$/, 'must not contain line breaks or NUL bytes'),
+  )
+  .min(1, 'must be a non-empty list of arguments')
+  .refine(
+    (argv) => !isShellExecutable(argv[0] ?? ''),
+    'must not run a shell; name the program directly',
+  )
+  .refine(
+    (argv) => !argv.some(isReservedFlag),
+    'must not name a watch, reporter or output flag; the runner adds its own reporter flags',
+  );
+
+/** Tier names are lowercase words; persona names are the Persona ids in personas.yml. */
+export const TIER_NAME = /^[a-z][a-z0-9_]*$/;
+export const PERSONA_NAME = /^[a-z][a-z0-9_]*$/;
+
+/**
+ * A Copilot model id is an opaque string. A placeholder left by a template (`<...>`) is named as such,
+ * so an unconfigured install fails with an explicit message instead of a pattern mismatch.
+ */
+export const ModelIdSchema = z.string().superRefine((value, context) => {
+  if (value.startsWith('<')) {
+    context.addIssue({
+      code: 'custom',
+      message: 'is an unconfigured placeholder; set an opaque Copilot model id',
+    });
+  } else if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/.test(value)) {
+    context.addIssue({
+      code: 'custom',
+      message: 'must be an opaque model id of letters, digits and . _ : / -',
+    });
+  }
+});
+
+const RunnerSchema = z
+  .object({
+    kind: z.enum(RUNNER_KINDS),
+    version: z.string().min(1),
+    argv: ArgvSchema,
+    timeout_seconds: POSITIVE_INTEGER,
+  })
+  .strict();
+
+const CheckSchema = z
+  .object({
+    id: z.string().regex(/^[a-z][a-z0-9_-]*$/),
+    kind: z.enum(CHECK_KINDS),
+    argv: ArgvSchema,
+  })
+  .strict();
 
 /** One file's settings, as written: every key optional, unknown keys rejected. */
 const ConfigFileSchema = z
@@ -25,6 +155,19 @@ const ConfigFileSchema = z
       })
       .strict()
       .optional(),
+    checkpoint: z.object({ n: POSITIVE_INTEGER.optional() }).strict().optional(),
+    failures: z.object({ max: POSITIVE_INTEGER.optional() }).strict().optional(),
+    runner: RunnerSchema.optional(),
+    checks: z.array(CheckSchema).optional(),
+    tiers: z
+      .record(z.string().regex(TIER_NAME, 'must be a tier name'), z.array(ModelIdSchema).min(1))
+      .optional(),
+    persona_tiers: z
+      .record(
+        z.string().regex(PERSONA_NAME, 'must be a persona name'),
+        z.string().regex(TIER_NAME, 'must be a tier name'),
+      )
+      .optional(),
   })
   .strict();
 type ConfigFile = z.infer<typeof ConfigFileSchema>;
@@ -39,6 +182,10 @@ function defaultConfig(): AgentflowConfig {
   return {
     jira: { jql: 'assignee = currentUser() AND status = "In Execution"' },
     git: { base: 'main', protected: ['main', 'master', 'develop'] },
+    checkpoint: { n: 3 },
+    failures: { max: 20 },
+    tiers: {},
+    persona_tiers: {},
   };
 }
 
@@ -61,18 +208,19 @@ function mergeLayer(base: AgentflowConfig, layer: ConfigFile): AgentflowConfig {
   return {
     jira: { ...base.jira, ...layer.jira },
     git: { ...base.git, ...layer.git },
+    checkpoint: { ...base.checkpoint, ...layer.checkpoint },
+    failures: { ...base.failures, ...layer.failures },
+    runner: layer.runner ?? base.runner,
+    checks: layer.checks ?? base.checks,
+    tiers: { ...base.tiers, ...layer.tiers },
+    persona_tiers: { ...base.persona_tiers, ...layer.persona_tiers },
   };
 }
 
 async function readConfigFile(root: string, name: string): Promise<ToolEnvelope<ConfigFile>> {
   const file = `.agentflow/${name}`;
-  let text: string;
-  try {
-    text = await readFile(join(root, '.agentflow', name), 'utf8');
-  } catch (error) {
-    if (isMissingFile(error)) return ok({});
-    throw error;
-  }
+  const text = await readAgentflowFile(root, name);
+  if (text === undefined) return ok({});
 
   let document: unknown;
   try {
@@ -105,10 +253,4 @@ function describeIssue(file: string, issue: z.ZodError['issues'][number]): strin
       .join('; ');
   }
   return `${file}: ${path.join('.') || '(file)'} ${issue.message}`;
-}
-
-/** The first line of a parser error: YAML errors may quote the surrounding source, which can hold a secret. */
-function firstLine(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.split('\n')[0] ?? '';
 }

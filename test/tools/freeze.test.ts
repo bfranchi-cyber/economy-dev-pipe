@@ -46,7 +46,7 @@ describe('approved versions and freeze checks', () => {
     const content = Buffer.from('# Approved Spec\r\n');
     await writeDocument(workspace, KEY, 'requirements.md', content);
     const record = makeRecord({
-      state: { stage: 'spec', waits: [] },
+      state: { stage: 'spec', waits: [], runs: {} },
       config_digest: await calculateConfigDigest(workspace),
     });
 

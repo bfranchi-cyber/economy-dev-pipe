@@ -13,6 +13,7 @@ import {
   createTicketHarness,
   disposeTicketHarnesses,
   issueSpecRun,
+  storeRunReport,
   memlogFile,
   readText,
   recordFile,
@@ -25,7 +26,12 @@ import {
 afterEach(disposeTicketHarnesses);
 
 async function seedRecord(home: string, key: string, stage: 'skipped' | 'stopped' | 'done') {
-  const saved = await commitRecord(home, REPO_ID, key, makeRecord({ state: { stage, waits: [] } }));
+  const saved = await commitRecord(
+    home,
+    REPO_ID,
+    key,
+    makeRecord({ state: { stage, waits: [], runs: {} } }),
+  );
   if (!saved.ok) throw new Error(saved.error.message);
 }
 
@@ -134,10 +140,10 @@ describe('start_ticket', () => {
 
     expect(await harness.tools.start_ticket({ key: 'PROJ-1' })).toMatchObject({
       ok: true,
-      data: { type: 'run_persona', run: { id: 'R-1', stage: 'spec', persona: 'spec' } },
+      data: { type: 'run_persona', run: { id: 'R-1', stage: 'spec', persona: 'intake' } },
     });
     const record = await recordOf(harness.home, 'PROJ-1');
-    expect(record.state).toMatchObject({ stage: 'spec', run: { id: 'R-1' } });
+    expect(record.state).toMatchObject({ stage: 'spec', runs: { 'R-1': { id: 'R-1' } } });
     expect(record.counters.ticket).toEqual({ patch_loops: 0, ask_human: 0 });
   });
 
@@ -181,13 +187,15 @@ describe('state tools serve real Ticket keys', () => {
   it('serves a started Ticket, returns E_INVALID_TRANSITION for an unknown key, and keeps FAKE-1 working', async () => {
     const harness = await createTicketHarness();
     await harness.tools.start_ticket({ key: 'PROJ-1' });
-    const run = { id: 'R-1', stage: 'spec', persona: 'spec' } as const;
 
     expect(await harness.tools.state_get({ key: 'PROJ-1' })).toMatchObject({
       ok: true,
       data: { type: 'run_persona', run: { id: 'R-1' } },
     });
-    expect(await harness.tools.state_advance({ key: 'PROJ-1', run, status: 0 })).toMatchObject({
+    await storeRunReport(harness.home, 'PROJ-1', 'R-1');
+    expect(
+      await harness.tools.state_advance({ key: 'PROJ-1', report_run_id: 'R-1' }),
+    ).toMatchObject({
       ok: true,
       data: { state: { stage: 'spec' } },
     });
@@ -253,7 +261,7 @@ describe('attribution in the State Tool', () => {
       data: { type: 'open_gate', kind: 'ask_human', reason: 'unattributed_change' },
     });
     expect(record.state).toMatchObject({ stage: 'ask_human', previous_stage: 'spec' });
-    expect(record.state.run).toBeUndefined();
+    expect(record.state.runs).toEqual({});
     expect(record.snapshots['R-2:start']).toBeUndefined();
     expect(await readText(memlogFile(harness.home, 'PROJ-1'))).toContain('notes.txt');
   });
@@ -280,11 +288,8 @@ describe('attribution in the State Tool', () => {
     const harness = await createTicketHarness({ capabilities: { elicitation: { form: {} } } });
     await harness.tools.start_ticket({ key: 'PROJ-1' });
     await harness.repo.writeFile('.agentflow/tickets/PROJ-1/requirements.md', '# Spec\n');
-    await harness.tools.state_advance({
-      key: 'PROJ-1',
-      run: { id: 'R-1', stage: 'spec', persona: 'spec' },
-      status: 0,
-    });
+    await storeRunReport(harness.home, 'PROJ-1', 'R-1');
+    await harness.tools.state_advance({ key: 'PROJ-1', report_run_id: 'R-1' });
     await harness.repo.writeFile('notes.txt', 'hand edit\n');
 
     const opened = await harness.tools.gate_request({ key: 'PROJ-1' });
@@ -303,11 +308,8 @@ describe('attribution in the State Tool', () => {
     const harness = await createTicketHarness({ capabilities: { elicitation: { form: {} } } });
     await harness.tools.start_ticket({ key: 'PROJ-1' });
     await harness.repo.writeFile('.agentflow/tickets/PROJ-1/requirements.md', '# Spec\n');
-    await harness.tools.state_advance({
-      key: 'PROJ-1',
-      run: { id: 'R-1', stage: 'spec', persona: 'spec' },
-      status: 0,
-    });
+    await storeRunReport(harness.home, 'PROJ-1', 'R-1');
+    await harness.tools.state_advance({ key: 'PROJ-1', report_run_id: 'R-1' });
 
     expect(await harness.tools.gate_request({ key: 'PROJ-1' })).toMatchObject({
       ok: true,

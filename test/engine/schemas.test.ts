@@ -17,6 +17,10 @@ import {
   GoalPhaseSchema,
   GoalStatusSchema,
   RunSchema,
+  RunReportSchema,
+  PendingEffectSchema,
+  DiscardRefPayloadSchema,
+  RestoreSnapshotPayloadSchema,
   RecordSchema,
   StageSchema,
   StateSchema,
@@ -32,6 +36,7 @@ const run = {
   id: 'R-1',
   stage: 'implement:green',
   persona: 'implementer',
+  boot_id: 'boot-1',
 };
 
 const counters = {
@@ -47,7 +52,7 @@ const counters = {
 
 const state = {
   stage: 'implement:green',
-  run,
+  runs: { 'R-1': run },
   cursor: {
     wave: 1,
     goal: 'G1',
@@ -429,7 +434,7 @@ describe('engine schemas', () => {
     expect(() =>
       RecordSchema.parse({
         ...record,
-        state: { ...state, run: { ...run, started_at: 'not-a-timestamp' } },
+        state: { ...state, runs: { 'R-1': { ...run, started_at: 'not-a-timestamp' } } },
       }),
     ).toThrow();
     expect(() => RecordSchema.parse({ ...record, config_digest: 'A'.repeat(64) })).toThrow();
@@ -447,6 +452,176 @@ describe('engine schemas', () => {
         },
       }),
     ).toThrow();
+  });
+});
+
+const HEX_TREE = 'b'.repeat(40);
+const HEX_HEAD = 'c'.repeat(40);
+const endSnapshot = {
+  id: HEX_TREE,
+  head: HEX_HEAD,
+  created_at: '2026-11-19T00:00:00.000Z',
+  paths: ['src/a.ts'],
+};
+const commitFact = { sha: HEX_HEAD, tree: HEX_TREE };
+const greenReport = {
+  run_id: 'R-2',
+  stage: 'implement:green',
+  persona: 'implementer',
+  status: 0,
+  summary: 'Green.',
+  result: { kind: 'green', goal: 'G1', scenario_ids: ['S1.1.1'], changed_paths: ['src/a.ts'] },
+  commit: commitFact,
+  end_snapshot: endSnapshot,
+};
+const discardPayload = { run_id: 'R-2', tree: HEX_TREE, ref: 'refs/agentflow/discard/R-2' };
+const restorePayload = { run_id: 'R-2', snapshot: HEX_TREE, paths: ['src/a.ts'] };
+
+describe('Run map, Run Report and journal payload contracts', () => {
+  it('requires every Run to carry the boot id that issued it', () => {
+    expect(RunSchema.parse(run)).toEqual(run);
+    const withoutBoot: Record<string, unknown> = { ...run };
+    delete withoutBoot.boot_id;
+    expect(() => RunSchema.parse(withoutBoot)).toThrow(ZodError);
+  });
+
+  it('keeps active Runs only in a strict state.runs map keyed by Run id', () => {
+    const parsed = StateSchema.parse({ stage: 'implement:green', waits: [], runs: { 'R-1': run } });
+    expect(parsed.runs).toEqual({ 'R-1': run });
+    expect(StateSchema.parse({ stage: 'spec', waits: [] }).runs).toEqual({});
+    expect(() => StateSchema.parse({ stage: 'implement:green', waits: [], run })).toThrow(ZodError);
+    expect(() =>
+      StateSchema.parse({ stage: 'implement:green', waits: [], runs: { 'R-9': run } }),
+    ).toThrow(ZodError);
+  });
+
+  it('accepts a status 0 implementation Report only with its commit and end Snapshot facts', () => {
+    expect(RunReportSchema.parse(greenReport)).toEqual(greenReport);
+    const withoutCommit: Record<string, unknown> = { ...greenReport };
+    delete withoutCommit.commit;
+    expect(() => RunReportSchema.parse(withoutCommit)).toThrow(ZodError);
+    expect(() =>
+      RunReportSchema.parse({ ...greenReport, commit: { sha: HEX_HEAD, tree: 'd'.repeat(40) } }),
+    ).toThrow(ZodError);
+    expect(() =>
+      RunReportSchema.parse({ ...greenReport, result: { ...greenReport.result, kind: 'red' } }),
+    ).toThrow(ZodError);
+    expect(() => RunReportSchema.parse({ ...greenReport, unexpected: true })).toThrow(ZodError);
+  });
+
+  it('accepts a Red report that commits its tests with status 0, and a status 1 report without a commit', () => {
+    const red = {
+      run_id: 'R-3',
+      stage: 'implement:red',
+      persona: 'implementer',
+      status: 0,
+      result: {
+        kind: 'red',
+        goal: 'G1',
+        scenario_ids: ['S1.1.1'],
+        changed_paths: ['test/a.test.ts'],
+      },
+      commit: commitFact,
+      end_snapshot: endSnapshot,
+    };
+    const blocked = {
+      run_id: 'R-3',
+      stage: 'implement:red',
+      persona: 'implementer',
+      status: 1,
+      reason: 'Cannot read the Scenario list.',
+    };
+
+    expect(RunReportSchema.parse(red)).toEqual(red);
+    expect(RunReportSchema.parse(blocked)).toEqual(blocked);
+  });
+
+  it('accepts generic journal rows and typed discard and restore payload rows', () => {
+    const discardRow = { kind: 'discard_ref', key: 'E-2', done: false, payload: discardPayload };
+    const restoreRow = {
+      kind: 'restore_snapshot',
+      key: 'E-3',
+      done: false,
+      payload: restorePayload,
+    };
+
+    expect(PendingEffectSchema.parse({ kind: 'push', key: 'E-1', done: false })).toEqual({
+      kind: 'push',
+      key: 'E-1',
+      done: false,
+    });
+    expect(PendingEffectSchema.parse(discardRow)).toEqual(discardRow);
+    expect(PendingEffectSchema.parse(restoreRow)).toEqual(restoreRow);
+  });
+
+  it('refuses a discard or restore row without its payload instead of guessing one', () => {
+    expect(() =>
+      PendingEffectSchema.parse({ kind: 'discard_ref', key: 'E-2', done: false }),
+    ).toThrow(ZodError);
+    expect(() =>
+      PendingEffectSchema.parse({ kind: 'restore_snapshot', key: 'E-3', done: false }),
+    ).toThrow(ZodError);
+  });
+
+  it('refuses payloads that are not literal git ids, refs or repo paths, and never restores .agentflow', () => {
+    expect(() =>
+      DiscardRefPayloadSchema.parse({ ...discardPayload, ref: 'refs/heads/main' }),
+    ).toThrow(ZodError);
+    expect(() =>
+      RestoreSnapshotPayloadSchema.parse({ ...restorePayload, snapshot: 'not-a-tree' }),
+    ).toThrow(ZodError);
+    expect(() =>
+      RestoreSnapshotPayloadSchema.parse({ ...restorePayload, paths: ['.agentflow/state.yml'] }),
+    ).toThrow(ZodError);
+    expect(() =>
+      RestoreSnapshotPayloadSchema.parse({ ...restorePayload, paths: ['../outside.ts'] }),
+    ).toThrow(ZodError);
+    expect(() =>
+      RestoreSnapshotPayloadSchema.parse({ ...restorePayload, paths: ['src/a.ts', 'src/a.ts'] }),
+    ).toThrow(ZodError);
+  });
+
+  it('refuses a Record whose run_reports entry is filed under another Run id', () => {
+    const record = {
+      state: { stage: 'spec', waits: [] },
+      boot_id: 'boot-1',
+      counters,
+      next_ids: {},
+      pending: [],
+      memlog_entries: 0,
+      approved_versions: {},
+      config_digest: 'a'.repeat(64),
+      gate_records: [],
+      run_reports: { 'R-2': greenReport },
+      snapshots: {},
+    };
+
+    expect(RecordSchema.parse(record).run_reports).toEqual({ 'R-2': greenReport });
+    expect(() => RecordSchema.parse({ ...record, run_reports: { 'R-9': greenReport } })).toThrow(
+      ZodError,
+    );
+  });
+});
+
+describe('triage_result failure payload', () => {
+  const triage = {
+    type: 'triage_result',
+    goal: 'G1',
+    result: 'wrong_reason',
+    payload: 'Bad import.',
+  };
+
+  it('accepts a triage_result carrying a valid shared failure', () => {
+    const failure = { id: 'S1.1.1', file_path: 'test/a.test.ts', message: 'Cannot find module.' };
+
+    expect(EventSchema.parse({ ...triage, failure })).toEqual({ ...triage, failure });
+  });
+
+  it('rejects a triage_result failure with a malformed field or an unknown key', () => {
+    expect(() => EventSchema.parse({ ...triage, failure: { id: 5 } })).toThrow(ZodError);
+    expect(() => EventSchema.parse({ ...triage, failure: { id: 'S1.1.1', stack: 'x' } })).toThrow(
+      ZodError,
+    );
   });
 });
 

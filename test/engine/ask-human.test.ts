@@ -12,6 +12,7 @@ import { DEFAULT_GRAPH } from '../../src/engine/stage-graph.js';
 
 const now = '2026-11-17T12:00:00.000Z';
 const ids = () => 'R-next';
+const bootId = 'boot-1';
 const signature = failureSignature({
   id: 'test-a',
   file_path: 'src/a.ts',
@@ -23,7 +24,7 @@ function stateFor(phase: GoalPhase, sameFailureRuns = 0, checkpointN: number | n
   return StateSchema.parse({
     stage,
     cursor: { wave: 1, goal: 'G1', phase, goals: { G1: 'in_progress' } },
-    run: { id: 'R-active', stage, persona: 'developer' },
+    runs: { 'R-active': { id: 'R-active', stage, persona: 'implementer', boot_id: bootId } },
     counters: {
       phase: { G1: { [phase]: { attempts: 1, same_failure_runs: sameFailureRuns } } },
       goal: {},
@@ -36,7 +37,7 @@ function stateFor(phase: GoalPhase, sameFailureRuns = 0, checkpointN: number | n
 }
 
 function decideEvent(state: State, event: Parameters<typeof decide>[1]) {
-  return decide(state, event, DEFAULT_GRAPH, { now, ids });
+  return decide(state, event, DEFAULT_GRAPH, { now, ids, boot_id: bootId });
 }
 
 describe('Ask Human and Loop Checkpoint', () => {
@@ -72,7 +73,7 @@ describe('Ask Human and Loop Checkpoint', () => {
       const state = StateSchema.parse({
         ...stateFor('green', 3),
         stage,
-        run: undefined,
+        runs: {},
         last_report: {
           run_id: 'R-prior',
           status: 0,
@@ -111,7 +112,14 @@ describe('Ask Human and Loop Checkpoint', () => {
   it('checks the triage Goal Phase loop before continuing its repeated work', () => {
     const state = StateSchema.parse({
       ...stateFor('triage', 3, null),
-      run: { id: 'R-active', stage: 'implement:triage', persona: 'developer' },
+      runs: {
+        'R-active': {
+          id: 'R-active',
+          stage: 'implement:triage',
+          persona: 'implementer',
+          boot_id: bootId,
+        },
+      },
     });
     const result = decideEvent(state, {
       type: 'run_report',
@@ -157,7 +165,7 @@ describe('Ask Human and Loop Checkpoint', () => {
     const state = StateSchema.parse({
       ...stateFor('refactor', 3),
       stage: 'ask_human',
-      run: undefined,
+      runs: {},
       previous_stage: 'implement:refactor',
       waits: ['ask_human'],
     });
@@ -197,7 +205,9 @@ describe('Ask Human and Loop Checkpoint', () => {
       const runId = `R-next-${attempt}`;
       state = StateSchema.parse({
         ...state,
-        run: { id: runId, stage: 'implement:green', persona: 'developer' },
+        runs: {
+          [runId]: { id: runId, stage: 'implement:green', persona: 'implementer', boot_id: bootId },
+        },
       });
       const result = decideEvent(state, {
         type: 'run_report',
@@ -208,6 +218,18 @@ describe('Ask Human and Loop Checkpoint', () => {
       expect(result.state.stage).toBe(attempt === 3 ? 'ask_human' : 'implement:green');
       state = result.state;
     }
+  });
+
+  it('raising Ask Human ends the Run of the Stage it leaves', () => {
+    const state = stateFor('green');
+    const result = decideEvent(state, {
+      type: 'ask_human',
+      reason: 'triage_anomaly',
+      evidence: 'decision needed',
+    });
+
+    expect(result.state.stage).toBe('ask_human');
+    expect(result.state.runs).toEqual({});
   });
 
   it.each([

@@ -4,7 +4,14 @@ import { join, posix } from 'node:path';
 import { nodeFileLayer, type FileLayer } from '../store/file-layer.js';
 import { ticketWorkspacePaths } from './paths.js';
 
-const DOCUMENT_NAMES = new Set(['requirements.md', 'plan.md', 'ticket.json']);
+/** Server-written documents: the Spec, Plan, Ticket snapshot, the Trace matrix and the latest test or Check output. */
+const DOCUMENT_NAMES = new Set([
+  'requirements.md',
+  'plan.md',
+  'ticket.json',
+  'trace.yml',
+  'latest-output.md',
+]);
 const NUMBERED_DOCUMENT_PATTERNS = [/^patch-[1-9]\d*\.md$/, /^correct-course-[1-9]\d*\.md$/];
 
 export interface DocumentOptions {

@@ -22,7 +22,9 @@ export interface SnapshotOptions {
 }
 
 /** The pathspec that keeps the whole pipeline folder out of every Snapshot (FR-43). */
-const PIPELINE_EXCLUDE = ':(exclude).agentflow';
+// A glob, not a literal: git refuses a literal pathspec that names an ignored path, and `.agentflow/` is
+// git-ignored in a real project. The glob excludes the folder whether or not it is ignored, and never adds it.
+const PIPELINE_EXCLUDE = ':(exclude,glob)**/.agentflow/**';
 
 const SNAPSHOT_FOLDER_PREFIX = 'agentflow-snapshot-';
 const SNAPSHOT_INDEX_NAME = 'index';

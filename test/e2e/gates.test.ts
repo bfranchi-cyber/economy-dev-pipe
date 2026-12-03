@@ -7,8 +7,9 @@ import { createDocTools } from '../../src/tools/doc.js';
 import { createGateTools } from '../../src/tools/gate.js';
 import { FAKE_TICKET_KEY } from '../../src/tools/fake-ticket.js';
 import { createStateTools } from '../../src/tools/state.js';
-import { loadRecord } from '../../src/store/record.js';
+import { commitRecord, loadRecord } from '../../src/store/record.js';
 import { ticketWorkspacePaths } from '../../src/workspace/paths.js';
+import { installPersonas } from '../support/run-fixtures.js';
 
 const REPO = 'repo-a';
 const KEY = FAKE_TICKET_KEY;
@@ -36,6 +37,7 @@ describe('Expected demo: an edited Spec is caught by the hash check', () => {
   it('scaffolds a Spec, approves it through the elicitation Gate, then reports artifact_changed after an on-disk edit', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agentflow-gates-demo-'));
     roots.push(root);
+    await installPersonas(root);
     const home = join(root, 'home');
     const bootId = 'boot-a';
     const now = () => '2026-11-19T12:00:00.000Z';
@@ -75,7 +77,19 @@ describe('Expected demo: an edited Spec is caught by the hash check', () => {
       data: { path: ticketWorkspacePaths(root, KEY).document('requirements.md') },
     });
 
-    expect(await state.state_advance({ key: KEY, run, status: 0 })).toMatchObject({
+    // The Persona's run_report tool stores the report; the test stores that same report directly.
+    const stored = await loadRecord(home, REPO, KEY);
+    if (!stored.ok) throw new Error(stored.error.message);
+    const reported = await commitRecord(home, REPO, KEY, {
+      ...stored.data,
+      run_reports: {
+        ...stored.data.run_reports,
+        [run.id]: { run_id: run.id, stage: 'spec', persona: 'intake', status: 0 },
+      },
+    });
+    if (!reported.ok) throw new Error(reported.error.message);
+
+    expect(await state.state_advance({ key: KEY, report_run_id: run.id })).toMatchObject({
       ok: true,
       data: { state: { stage: 'spec' } },
     });

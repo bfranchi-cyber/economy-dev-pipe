@@ -43,11 +43,22 @@ export function mapElicitationResult(
   };
 }
 
+/**
+ * The decision form of a Gate. strengthen_test is offered only at a triage anomaly, the one Ask Human it answers
+ * (G-58), and it is described, so the human reads what it does before choosing it.
+ */
 export function buildDecisionForm(
   kind: GateKind,
   message = `Choose a decision for the ${kind} Gate.`,
+  reason?: string,
 ): ElicitationForm {
-  const decisions = DEFAULT_GRAPH.gates[kind]?.decisions ?? [];
+  const decisions = (DEFAULT_GRAPH.gates[kind]?.decisions ?? []).filter(
+    (decision) => decision !== 'strengthen_test' || reason === 'triage_anomaly',
+  );
+  const shownMessage = decisions.includes('strengthen_test')
+    ? `${message}
+strengthen_test: the test does not check the behaviour strongly enough; the current Goal returns to Red to write a stronger test.`
+    : message;
   const properties: ElicitationForm['requestedSchema']['properties'] = {
     decision: { type: 'string', title: 'Decision', enum: [...decisions] },
   };
@@ -59,7 +70,7 @@ export function buildDecisionForm(
     };
   }
   return {
-    message,
+    message: shownMessage,
     requestedSchema: {
       type: 'object',
       properties,

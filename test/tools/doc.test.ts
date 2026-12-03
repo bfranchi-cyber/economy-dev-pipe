@@ -11,6 +11,7 @@ import { makeRecord } from '../store/record-fixtures.js';
 import { writeDocument } from '../../src/workspace/documents.js';
 import { renderSpec, renderPlan, renderPatchPlan } from '../../src/engine/docs.js';
 import type { CorrectCourse, PatchPlan, Plan, Spec } from '../../src/engine/schemas.js';
+import { installPersonas } from '../support/run-fixtures.js';
 
 const REPO_ID = 'repo-a';
 const KEY = FAKE_TICKET_KEY;
@@ -19,6 +20,7 @@ const roots: string[] = [];
 async function makeRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'agentflow-doc-tools-'));
   roots.push(root);
+  await installPersonas(root);
   return root;
 }
 
@@ -100,7 +102,7 @@ async function persistRun(
     KEY,
     makeRecord({
       boot_id: 'boot-a',
-      state: { stage, run: { id, stage, persona }, waits: [] },
+      state: { stage, runs: { [id]: { id, stage, persona, boot_id: 'boot-a' } }, waits: [] },
     }),
   );
   return { key: KEY, run_id: id };
@@ -114,7 +116,7 @@ describe('document tools', () => {
   it('writes a validated Spec through the server and returns its path and exact-byte hash', async () => {
     const root = await makeRoot();
     const tools = await makeTools(root);
-    const run = await persistRun(root, 'spec', 'spec');
+    const run = await persistRun(root, 'spec', 'intake');
 
     const result = await tools.doc_scaffold({ ...run, kind: 'spec', value: spec });
 
@@ -137,7 +139,7 @@ describe('document tools', () => {
   it('returns every Spec validation problem and writes nothing for invalid input', async () => {
     const root = await makeRoot();
     const tools = await makeTools(root);
-    const run = await persistRun(root, 'spec', 'spec');
+    const run = await persistRun(root, 'spec', 'intake');
 
     const result = await tools.doc_scaffold({
       ...run,
@@ -201,7 +203,14 @@ describe('document tools', () => {
         next_ids: { patch_plan: 4 },
         state: {
           stage: 'patch_plan',
-          run: { id: 'R-active', stage: 'patch_plan', persona: 'planner' },
+          runs: {
+            'R-active': {
+              id: 'R-active',
+              stage: 'patch_plan',
+              persona: 'planner',
+              boot_id: 'boot-a',
+            },
+          },
           waits: [],
         },
       }),
@@ -241,7 +250,14 @@ describe('document tools', () => {
         next_ids: { correct_course: 2 },
         state: {
           stage: 'patch_plan',
-          run: { id: 'R-active', stage: 'patch_plan', persona: 'planner' },
+          runs: {
+            'R-active': {
+              id: 'R-active',
+              stage: 'patch_plan',
+              persona: 'planner',
+              boot_id: 'boot-a',
+            },
+          },
           waits: [],
         },
       }),
@@ -281,7 +297,7 @@ describe('document tools', () => {
       join(root, 'home'),
       REPO_ID,
       KEY,
-      makeRecord({ boot_id: 'boot-a', state: { stage: 'spec', waits: [] } }),
+      makeRecord({ boot_id: 'boot-a', state: { stage: 'spec', runs: {}, waits: [] } }),
     );
     const noRun = await tools.doc_scaffold({
       key: KEY,
@@ -312,7 +328,7 @@ describe('document tools', () => {
       makeRecord({
         approved_versions: { plan: planBlob, 'patch-1': patchBlob },
         boot_id: 'boot-a',
-        state: { stage: 'plan', waits: [] },
+        state: { stage: 'plan', waits: [], runs: {} },
       }),
     );
 

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadRecord } from '../../src/store/record.js';
 import {
+  BOOT_ID,
   REPO_ID,
   createTicketHarness,
   disposeTicketHarnesses,
@@ -42,7 +43,7 @@ describe('stop_ticket', () => {
       pending_action: 'stop',
       previous_stage: 'spec',
     });
-    expect(record.state.run).toBeUndefined();
+    expect(record.state.runs).toEqual({});
     expect(record.gate_records).toEqual([]);
     expect(record.pending_gates).toHaveLength(1);
   });
@@ -81,7 +82,10 @@ describe('stop_ticket', () => {
       await harness.tools.gate_confirm({ key: 'PROJ-1', gate_id: 'GR-1', decision: 'reject' }),
     ).toMatchObject({ ok: true, data: { state: { stage: 'spec' } } });
     const after = await recordOf(harness.home, 'PROJ-1');
-    expect(after.state).toMatchObject({ stage: 'spec', run: { stage: 'spec', persona: 'spec' } });
+    expect(after.state).toMatchObject({ stage: 'spec' });
+    expect(Object.values(after.state.runs)).toEqual([
+      expect.objectContaining({ stage: 'spec', persona: 'intake', boot_id: BOOT_ID }),
+    ]);
     expect(after.state.pending_action).toBeUndefined();
     expect(after.state.previous_stage).toBeUndefined();
     expect(after.approved_versions).toEqual(before.approved_versions);
@@ -246,7 +250,7 @@ describe('start_ticket with restart', () => {
 
     expect(
       await harness.tools.gate_confirm({ key: 'PROJ-1', gate_id: 'GR-2', decision: 'approve' }),
-    ).toMatchObject({ ok: true, data: { state: { stage: 'spec', run: { stage: 'spec' } } } });
+    ).toMatchObject({ ok: true, data: { state: { stage: 'spec' } } });
     const archived = await archivesOf(harness.home, 'PROJ-1');
     expect(archived).toHaveLength(1);
     const archivedRecord = await readText(
@@ -255,7 +259,10 @@ describe('start_ticket with restart', () => {
     expect(archivedRecord).toContain('stage: stopped');
     expect(archivedRecord).toContain('stopped_reason: Moved');
     const current = await recordOf(harness.home, 'PROJ-1');
-    expect(current.state).toMatchObject({ stage: 'spec', run: { stage: 'spec' } });
+    expect(current.state).toMatchObject({ stage: 'spec' });
+    expect(Object.values(current.state.runs)).toEqual([
+      expect.objectContaining({ stage: 'spec', boot_id: BOOT_ID }),
+    ]);
     expect(current.snapshots.baseline).toBeDefined();
     expect(current.memlog_entries).toBe(1);
     expect(await readText(ticketJsonFile(harness.repo.root, 'PROJ-1'))).toBe(snapshotBefore);

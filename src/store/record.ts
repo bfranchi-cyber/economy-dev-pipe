@@ -57,7 +57,7 @@ export async function loadRecord(
 
   let record: ServerRecord;
   try {
-    record = RecordSchema.parse(parse(contents));
+    record = RecordSchema.parse(normalizeLegacyRecord(parse(contents)));
   } catch (error) {
     return corruptRecord(path, error);
   }
@@ -70,6 +70,30 @@ export async function loadRecord(
     }
   }
   return { ok: true, data: record };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Input-only compatibility at the load boundary: a legacy `state.run` moves into `state.runs` keyed
+ * by its id. A legacy Run without boot identity takes the owning record's boot id. Ambiguous or
+ * malformed representations throw, and the caller reports them as E_RECORD_CORRUPT. Nothing else in
+ * the record changes, and new writes never carry `state.run`.
+ */
+export function normalizeLegacyRecord(raw: unknown): unknown {
+  if (!isPlainObject(raw) || !isPlainObject(raw.state)) return raw;
+  const { run: legacy, ...state } = raw.state;
+  if (legacy === undefined) return raw;
+  if ('runs' in state) {
+    throw new Error('Record carries both state.run and state.runs; only state.runs is allowed.');
+  }
+  if (!isPlainObject(legacy) || typeof legacy.id !== 'string' || legacy.id.length === 0) {
+    throw new Error('Legacy state.run is malformed: it must be a Run with a non-empty id.');
+  }
+  const run = legacy.boot_id === undefined ? { ...legacy, boot_id: raw.boot_id } : legacy;
+  return { ...raw, state: { ...state, runs: { [legacy.id]: run } } };
 }
 
 function corruptRecord(path: string, error: unknown): StoreResult<never> {

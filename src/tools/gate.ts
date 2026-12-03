@@ -14,12 +14,14 @@ import {
 import { decide, withoutStateFields } from '../engine/decide.js';
 import { updateCounters } from '../engine/counters.js';
 import { schedulePlan } from '../engine/schedule.js';
+import { waivedExpectation } from '../engine/overrides.js';
 import {
   AskHumanReasonSchema,
   GateDecisionSchema,
   GateSchema,
   type GateDecision,
   type GateKind,
+  type GoalStatus,
   type GateRecord,
   type PendingGate,
   type ServerRecord,
@@ -45,6 +47,7 @@ import { gateContent } from '../gates/content.js';
 import { sha256 } from '../gates/digest.js';
 import { readDocument, writeDocument } from '../workspace/documents.js';
 import { getRepoPaths, ticketWorkspacePaths } from '../workspace/paths.js';
+import { readCurrentPlan } from './doc.js';
 import { checkFrozen, restoreApproved, type ApprovedArtifact } from './freeze.js';
 import { createToolSupport, errorResult, failureEnvelope, ToolFailure } from './tool-support.js';
 
@@ -373,7 +376,16 @@ function approvedVersionsAfter(
   return versions;
 }
 
+/** The State once an Ask Human or other Gate decision completes: its open reason is no longer open. */
 function completedState(state: State, kind: GateKind, decision: GateDecision): State {
+  return completedGateState(
+    kind === 'ask_human' ? withoutStateFields(state, 'ask_reason') : state,
+    kind,
+    decision,
+  );
+}
+
+function completedGateState(state: State, kind: GateKind, decision: GateDecision): State {
   const wait = gateWait(kind);
   const waits = state.waits.filter((candidate) => candidate !== 'ask_human' && candidate !== wait);
   if (kind === 'ask_human' && decision === 'continue') {
@@ -390,6 +402,83 @@ function completedState(state: State, kind: GateKind, decision: GateDecision): S
   }
   if (kind !== 'confirm_action') return { ...state, waits };
   return { ...withoutStateFields(state, 'pending_action', 'previous_stage'), waits };
+}
+
+/**
+ * A Plan approval that starts Red takes the Goal cursor from the approved Plan: every Goal in schedule order,
+ * the first one in progress. The cursor serves the first Wave of the schedule and carries the whole schedule, so
+ * each later Wave starts its own Red when the Wave before it has finished (FR14).
+ */
+async function startingCursor(
+  root: string,
+  key: string,
+  record: ServerRecord,
+  fileLayer: FileLayer,
+  kind: GateKind,
+  decision: GateDecision,
+  state: State,
+): Promise<State> {
+  if (kind !== 'plan' || decision !== 'approve' || state.stage !== 'implement:red') return state;
+  const plan = await readCurrentPlan(root, key, record, fileLayer);
+  const schedule = schedulePlan(plan, []);
+  if (schedule.error !== undefined) {
+    throw new ToolFailure(
+      'E_INVALID_TRANSITION',
+      `The Plan cannot be scheduled: ${schedule.error}`,
+    );
+  }
+  const [wave] = schedule.waves;
+  const [first] = wave ?? [];
+  if (wave === undefined || first === undefined) {
+    throw new ToolFailure('E_INVALID_TRANSITION', 'The Plan has no Goals.');
+  }
+  // Every scheduled Goal carries its status, so a Wave a trace gap returns to keeps its progress (FR14).
+  const goals: Record<string, GoalStatus> = {};
+  for (const goal of schedule.waves.flat())
+    goals[goal] = goal === first ? 'in_progress' : 'pending';
+  return {
+    ...state,
+    cursor: { wave: 1, waves: schedule.waves, goal: first, phase: 'red', goals },
+  };
+}
+
+/**
+ * The overrides and pending anomalies a triage anomaly's Gate decision leaves (FR18). Only the human's own
+ * `continue` writes an override, linked to this decision's GateRecord, and it clears only passed_unexpectedly
+ * anomalies (effective expectation `existing`). Any other decision clears the pending findings. A continue over an
+ * anomaly it cannot clear is refused before any write.
+ */
+function triageDecision(
+  record: ServerRecord,
+  gate: { kind: GateKind; reason?: string },
+  decision: GateDecision,
+  gateRecordId: string,
+): { overrides: ServerRecord['overrides']; pending: ServerRecord['pending_triage'] } {
+  if (gate.kind !== 'ask_human' || gate.reason !== 'triage_anomaly') {
+    return { overrides: record.overrides, pending: record.pending_triage };
+  }
+  if (record.pending_triage === undefined) {
+    throw new ToolFailure('E_INVALID_TRANSITION', 'No triage anomaly is pending for this Gate.');
+  }
+  if (decision !== 'continue') return { overrides: record.overrides, pending: undefined };
+  const overrides = { ...record.overrides };
+  for (const finding of record.pending_triage.findings) {
+    const scenarioId = finding.scenario_id;
+    const effective = waivedExpectation(finding.problem);
+    if (scenarioId === undefined || effective === undefined) {
+      throw new ToolFailure(
+        'E_INVALID_TRANSITION',
+        `Continue cannot waive the ${finding.problem} finding of ${finding.goal}: its coverage must be fixed; choose another decision.`,
+      );
+    }
+    overrides[scenarioId] = {
+      scenario_id: scenarioId,
+      gate_record_id: gateRecordId,
+      effective_expectation: effective,
+      problem: finding.problem,
+    };
+  }
+  return { overrides, pending: undefined };
 }
 
 async function makeDecisionRecord(
@@ -426,6 +515,7 @@ async function makeDecisionRecord(
   const decision = decide(record.state, { type: 'gate_decision', gate: validGate }, DEFAULT_GRAPH, {
     now: now(),
     ids,
+    boot_id: options.bootId,
   });
   if (decision.error || !decision.row_id) {
     throw new ToolFailure(
@@ -470,6 +560,7 @@ async function makeDecisionRecord(
     subject: pending.context.bytes,
     nextId: () => gateNumber(gate.id),
   });
+  const triage = triageDecision(record, gate, validGate.decision, gateRecord.id);
   let approved_versions = record.approved_versions;
   if (response.decision === 'approve' && pending.context.artifact) {
     const bytes = await readDocument(
@@ -482,9 +573,18 @@ async function makeDecisionRecord(
     approved_versions = approvedVersionsAfter(record, pending.context.artifact, hash);
   }
 
-  const state = completedState(decision.state, gate.kind, validGate.decision);
+  const state = await startingCursor(
+    options.workspaceRoot,
+    key,
+    record,
+    fileLayer,
+    gate.kind,
+    validGate.decision,
+    completedState(decision.state, gate.kind, validGate.decision),
+  );
   let counterState: State = { ...state, counters: record.counters };
-  if (response.decision === 'edit') {
+  // The counters are applied here, from the record: a strengthen_test is a requested revision, so an edit.
+  if (response.decision === 'edit' || validGate.decision === 'strengthen_test') {
     counterState = updateCounters(counterState, { type: 'gate_edited', gate: gate.kind });
   } else if (response.decision === 'approve') {
     counterState = updateCounters(counterState, { type: 'gate_approved', gate: gate.kind });
@@ -496,6 +596,8 @@ async function makeDecisionRecord(
     gate_records: [...record.gate_records, gateRecord],
     pending_gates: record.pending_gates.filter(({ id }) => id !== gate.id),
     approved_versions,
+    overrides: triage.overrides,
+    pending_triage: triage.pending,
   };
   return { record: nextRecord, gateRecord, state: nextRecord.state, rowId: decision.row_id };
 }
@@ -650,7 +752,9 @@ export function createGateTools(options: GateToolsOptions): {
       });
     }
 
-    const result = await options.elicit(buildDecisionForm(pending.gate.kind, shown));
+    const result = await options.elicit(
+      buildDecisionForm(pending.gate.kind, shown, pending.gate.reason),
+    );
     const response = mapElicitationResult(result, pending.gate.kind, ids());
     if (!response) return { ok: true, data: pendingView(pending.gate, shown) };
     return support.withTicketRecord(key, async (record) => {

@@ -1,15 +1,28 @@
 import { randomUUID } from 'node:crypto';
-import type { ServerRecord } from '../engine/schemas.js';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  PendingEffectSchema,
+  type DiscardRefPayload,
+  type PendingEffect,
+  type RestoreSnapshotPayload,
+  type ServerRecord,
+} from '../engine/schemas.js';
 import { memlogEntryCount, reconcileMemlog } from './append-log.js';
 import { nodeFileLayer, type FileLayer } from './file-layer.js';
 import { withTicketMutex } from './mutex.js';
 import { commitRecord, isMissingRecord, loadRecord } from './record.js';
 
-export interface JournalEffect {
-  kind: string;
-  key: string;
-  done?: boolean;
-}
+/** A journal row as stored and handed to an executor: a typed row or a generic legacy row. */
+export type JournalEffect = PendingEffect;
+
+/**
+ * An effect a transition asks the journal to record. A discard or restore request carries its typed
+ * payload; any other kind is a generic row and carries none.
+ */
+export type JournalEffectRequest =
+  | { kind: 'discard_ref'; payload: DiscardRefPayload }
+  | { kind: 'restore_snapshot'; payload: RestoreSnapshotPayload }
+  | { kind: string };
 
 export interface JournalOptions {
   home: string;
@@ -21,13 +34,42 @@ export interface JournalOptions {
   memlogPath?: (ticketKey: string) => string;
 }
 
+/**
+ * A transition the journal refuses before any write. Its `code` is always E_INVALID_TRANSITION, so
+ * a caller can tell a lost race from corruption or a failed effect.
+ */
+export class JournalRefusedError extends Error {
+  readonly code = 'E_INVALID_TRANSITION';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'JournalRefusedError';
+  }
+}
+
 export interface Journal {
+  /**
+   * Records a transition and its effects, then runs them. With `expected`, the stored record must
+   * deep-equal it (the record as the caller loaded it) under the Ticket mutex, or nothing is
+   * written and JournalRefusedError is thrown. Unfinished rows already in the journal are kept, in
+   * order, before the new effects, so a crashed effect is never dropped.
+   */
   commitTransition(
     ticketKey: string,
     state: ServerRecord,
-    effects: Array<{ kind: string }>,
+    effects: ReadonlyArray<JournalEffectRequest>,
+    expected?: ServerRecord,
   ): Promise<void>;
   resumePending(ticketKey: string): Promise<void>;
+}
+
+/**
+ * The stored row for a request. A typed kind without its payload throws here, before any write.
+ */
+function pendingEntry(request: JournalEffectRequest, key: string): PendingEffect {
+  const base = { kind: request.kind, key, done: false };
+  const entry = 'payload' in request ? { ...base, payload: request.payload } : base;
+  return PendingEffectSchema.parse(entry);
 }
 
 export function createJournal(options: JournalOptions): Journal {
@@ -72,9 +114,19 @@ export function createJournal(options: JournalOptions): Journal {
   }
 
   return {
-    async commitTransition(ticketKey, state, effects): Promise<void> {
+    async commitTransition(ticketKey, state, effects, expected): Promise<void> {
       await withTicketMutex(`${options.repoId}/${ticketKey}`, async () => {
-        const pending = effects.map(({ kind }) => ({ kind, key: makeKey(), done: false }));
+        const current = await loadCurrent(ticketKey);
+        if (expected !== undefined && !isDeepStrictEqual(current, expected)) {
+          throw new JournalRefusedError(
+            `The Ticket record of ${ticketKey} changed since it was read; the transition was not applied.`,
+          );
+        }
+        const unfinished = current?.pending.filter((entry) => !entry.done) ?? [];
+        const pending = [
+          ...unfinished,
+          ...effects.map((request) => pendingEntry(request, makeKey())),
+        ];
         const memlog_entries = options.memlogPath
           ? await memlogEntryCount(options.memlogPath(ticketKey), fileLayer)
           : state.memlog_entries;

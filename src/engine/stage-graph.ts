@@ -69,12 +69,12 @@ const goalPhases = Object.fromEntries(goalPhaseEntries) as Record<GoalPhase, Sta
 
 const stageDefinitions: Record<Stage, StageDefinition> = {
   start: { owner: 'tool' },
-  spec: { owner: 'persona', persona: 'spec' },
+  spec: { owner: 'persona', persona: 'intake' },
   plan: { owner: 'persona', persona: 'planner' },
-  'implement:red': { owner: 'persona', persona: 'developer', phase: 'red' },
+  'implement:red': { owner: 'persona', persona: 'implementer', phase: 'red' },
   'implement:triage': { owner: 'tool', phase: 'triage' },
-  'implement:green': { owner: 'persona', persona: 'developer', phase: 'green' },
-  'implement:refactor': { owner: 'persona', persona: 'developer', phase: 'refactor' },
+  'implement:green': { owner: 'persona', persona: 'implementer', phase: 'green' },
+  'implement:refactor': { owner: 'persona', persona: 'refactorer', phase: 'refactor' },
   checks: { owner: 'tool' },
   escalation: { owner: 'gate' },
   trace: { owner: 'tool' },
@@ -98,7 +98,7 @@ const gateDefinitions: Partial<Record<GateKind, GateDefinition>> = {
   correct_course: { stage: 'correct_course', decisions: ['approve', 'edit', 'reject'] },
   ask_human: {
     stage: 'ask_human',
-    decisions: ['continue', 'escalate', 'edit_plan', 'stop', 'reopen_gate'],
+    decisions: ['continue', 'escalate', 'edit_plan', 'stop', 'reopen_gate', 'strengthen_test'],
   },
   confirm_action: { stage: 'confirm_action', decisions: ['approve', 'reject'] },
 };
@@ -154,7 +154,7 @@ const rowDefinitions: readonly RowDefinition[] = [
   ['G-14', 'checks', 'check_result', 'after_green_pass', 'implement:refactor', 'tool'],
   ['G-15', 'checks', 'check_result', 'after_green_fail', 'implement:green', 'tool'],
   ['G-16', 'implement:refactor', 'run_report', 'status_0', 'checks', 'persona', undefined, 0],
-  ['G-17', 'checks', 'check_result', 'after_refactor_pass_more_goals', 'implement:red', 'tool'],
+  ['G-17', 'checks', 'check_result', 'after_refactor_pass_more_goals', 'implement:green', 'tool'],
   ['G-18', 'checks', 'check_result', 'after_refactor_pass_last_goal', 'trace', 'tool'],
   ['G-19', 'checks', 'check_result', 'after_refactor_fail', 'implement:refactor', 'tool'],
   [
@@ -203,6 +203,18 @@ const rowDefinitions: readonly RowDefinition[] = [
   ['G-54', 'confirm_action', 'gate_decision', 'approve_skip', 'skipped', 'gate', 'approve'],
   ['G-55', 'confirm_action', 'gate_decision', 'approve_restart', 'spec', 'gate', 'approve'],
   ['G-56', 'confirm_action', 'gate_decision', 'reject', 'previous_stage', 'gate', 'reject'],
+  // A Wave's last Goal passes Refactor and Checks, and a later Wave is scheduled: its first Red starts (FR14).
+  ['G-57', 'checks', 'check_result', 'after_refactor_pass_next_wave', 'implement:red', 'tool'],
+  // A triage anomaly the human answers by strengthening the test: the current Goal goes back to Red (FR18).
+  [
+    'G-58',
+    'ask_human',
+    'gate_decision',
+    'strengthen_test',
+    'implement:red',
+    'gate',
+    'strengthen_test',
+  ],
 ];
 
 const rows: GraphRow[] = rowDefinitions.map(

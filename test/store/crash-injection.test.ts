@@ -130,7 +130,7 @@ async function transition(
   );
   await journalFor(home, fileLayer, executions).commitTransition(
     TICKET,
-    { ...current, state: { stage: 'plan', waits: [] } },
+    { ...current, state: { stage: 'plan', waits: [], runs: {} } },
     [{ kind: 'push' }, { kind: 'commit' }],
   );
 }

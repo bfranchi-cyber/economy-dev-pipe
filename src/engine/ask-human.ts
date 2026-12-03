@@ -1,4 +1,5 @@
 import { updateCounters } from './counters.js';
+import { withoutStageRuns } from './runs.js';
 import { type AskHumanReason, type Effect, type Stage, type State } from './schemas.js';
 import type { StageGraph } from './stage-graph.js';
 
@@ -38,9 +39,10 @@ export function raiseAskHuman(
   const transitioned: State = {
     ...state,
     stage: askHumanStage,
-    run: undefined,
+    runs: withoutStageRuns(state.runs, state.stage),
     previous_stage: state.stage,
     waits: queued,
+    ask_reason: reason,
   };
   const counted = updateCounters(transitioned, { type: 'ask_human_gate_opened' });
   return {
@@ -67,7 +69,6 @@ export function continueAfterAskHuman(state: State, graph: StageGraph): State {
   return {
     ...state,
     stage: target,
-    run: undefined,
     previous_stage: undefined,
     waits,
     ...(counters ? { counters } : {}),

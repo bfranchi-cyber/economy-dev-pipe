@@ -134,7 +134,7 @@ const catalog: ReadonlyArray<{
     from: 'checks',
     event: 'check_result',
     condition: 'after_refactor_pass_more_goals',
-    to: 'implement:red',
+    to: 'implement:green',
     owner: 'tool',
   },
   {
@@ -478,6 +478,23 @@ describe('stage graph', () => {
       },
     };
     expect(() => validateGraph(invalidGraph)).toThrow(/outgoing edge/i);
+  });
+
+  it.each([
+    ['spec', 'intake'],
+    ['plan', 'planner'],
+    ['implement:red', 'implementer'],
+    ['implement:green', 'implementer'],
+    ['implement:refactor', 'refactorer'],
+    ['patch_plan', 'planner'],
+  ] as const)('%s runs as the PRD %s Persona', (stage, persona) => {
+    expect(DEFAULT_GRAPH.stages[stage].persona).toBe(persona);
+  });
+
+  it('keeps the Stage Graph row ids stable while the Persona identities change', () => {
+    expect(DEFAULT_GRAPH.rows.map((row) => row.id)).toEqual(
+      Array.from({ length: 58 }, (_, index) => `G-${index + 1}`),
+    );
   });
 
   it('validates the default graph at load time', () => {

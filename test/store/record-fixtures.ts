@@ -2,7 +2,7 @@ import type { ServerRecord } from '../../src/engine/schemas.js';
 
 export function makeRecord(overrides: Partial<ServerRecord> = {}): ServerRecord {
   return {
-    state: { stage: 'spec', waits: [] },
+    state: { stage: 'spec', waits: [], runs: {} },
     boot_id: 'boot-1',
     counters: { phase: {}, goal: {}, ticket: { patch_loops: 0, ask_human: 0 }, gate: {} },
     next_ids: {},
@@ -14,6 +14,7 @@ export function makeRecord(overrides: Partial<ServerRecord> = {}): ServerRecord 
     pending_gates: [],
     run_reports: {},
     snapshots: {},
+    overrides: {},
     ...overrides,
   };
 }

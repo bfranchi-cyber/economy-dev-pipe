@@ -1,0 +1,1 @@
+Turn the approved Spec into the Plan with `doc_scaffold`: Goals with Scenarios (id, tag `new`, `change` or `existing`, and text), dependencies and file globs. You have no edit or terminal tools. Finish with `run_report`.

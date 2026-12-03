@@ -111,6 +111,7 @@ async function setup(
     options.response ?? { action: 'accept', content: { decision: 'approve' } };
   const state = {
     stage: options.stage ?? 'spec',
+    runs: {},
     waits: options.waits ?? ['gate_spec'],
     ...(options.reason ? { previous_stage: 'spec' as const } : {}),
     ...(options.reason ? { waits: options.waits ?? ['ask_human'] } : {}),
@@ -370,7 +371,7 @@ describe('gate tools', () => {
       join(root, 'home'),
       REPO_ID,
       KEY,
-      makeRecord({ boot_id: 'boot-a', state: { stage: 'spec', waits: ['gate_spec'] } }),
+      makeRecord({ boot_id: 'boot-a', state: { stage: 'spec', waits: ['gate_spec'], runs: {} } }),
     );
     await tools.gate_request({ key: KEY });
 
@@ -486,6 +487,7 @@ describe('gate tools', () => {
           stage: 'ask_human',
           previous_stage: 'spec',
           reopen_stage: 'spec',
+          runs: {},
           waits: ['ask_human'],
         },
         approved_versions: { spec: actualHash },
@@ -538,6 +540,7 @@ describe('gate tools', () => {
           stage: 'ask_human',
           previous_stage: 'spec',
           reopen_stage: 'spec',
+          runs: {},
           waits: ['ask_human'],
         },
         approved_versions: { spec: approvedHash },

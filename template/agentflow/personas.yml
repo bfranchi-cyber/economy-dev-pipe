@@ -1,0 +1,86 @@
+# Persona template for B9 to package. Copied to .agentflow/personas.yml by the installer.
+# Every <...> placeholder must become an opaque Copilot model id before the loader accepts the file.
+# The PRD names cheap-tier candidates only; medium and high ids are left for the team to set.
+base_prompt: prompts/_senior-base.md
+
+tiers:
+  cheap: [haiku-5.5, luna-6]
+  medium: [<medium-model-id>]
+  high: [<high-model-id>]
+
+personas:
+  conductor:
+    prompt: prompts/conductor.md
+    default: cheap
+    tools:
+      [
+        state_get,
+        state_advance,
+        gate_request,
+        gate_confirm,
+        start_ticket,
+        stop_ticket,
+        skip_ticket,
+        subagent,
+      ]
+  intake:
+    prompt: prompts/intake.md
+    default: cheap
+    tools: [bundle_get, doc_scaffold, ask_human, run_report]
+  planner:
+    prompt: prompts/planner.md
+    default: medium
+    tools: [bundle_get, doc_scaffold, ask_human, run_report]
+  implementer:
+    prompt: prompts/implementer.md
+    default: cheap
+    tools:
+      [
+        bundle_get,
+        edit,
+        read,
+        search,
+        run_tests,
+        run_checks,
+        commit_prepare,
+        handoff_create,
+        ask_human,
+        run_report,
+      ]
+  refactorer:
+    prompt: prompts/refactorer.md
+    default: cheap
+    tools:
+      [
+        bundle_get,
+        edit,
+        read,
+        search,
+        run_tests,
+        run_checks,
+        commit_prepare,
+        handoff_create,
+        ask_human,
+        run_report,
+      ]
+  reviewer:
+    prompt: prompts/reviewer.md
+    default: cheap
+    tools: [bundle_get, run_report]
+  synthesizer:
+    prompt: prompts/synthesizer.md
+    default: medium
+    tools: [bundle_get, ask_human, run_report]
+  walkthrough:
+    prompt: prompts/walkthrough.md
+    default: cheap
+    tools: [bundle_get, run_report]
+  curator:
+    prompt: prompts/curator.md
+    default: cheap
+    tools: [bundle_get, run_report]
+  escalation:
+    prompt: prompts/escalation.md
+    default: high
+    tools:
+      [bundle_get, edit, read, search, run_tests, run_checks, commit_prepare, ask_human, run_report]

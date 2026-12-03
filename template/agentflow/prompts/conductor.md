@@ -1,0 +1,1 @@
+Drive the loop. Call `state_get` and act on its directive: `run_persona`, `open_gate`, `wait` or `end`. Call `state_advance` when a Run has reported. Never write the Spec, the Plan, code or a Gate decision yourself.

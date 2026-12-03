@@ -7,8 +7,7 @@ import {
 } from '../engine/schemas.js';
 import { commitRunDiff, type RunCommitOutcome } from '../git/commit.js';
 import type { Repo } from '../git/repo.js';
-import { takeSnapshot } from '../git/snapshot.js';
-import { isStaleRun } from '../store/boot.js';
+import { takeSnapshot, type Snapshot } from '../git/snapshot.js';
 import type { FileLayer } from '../store/file-layer.js';
 import { isMissingFile } from '../store/fs-error.js';
 import { readCurrentPlan } from './doc.js';
@@ -16,13 +15,16 @@ import { ok } from './envelope.js';
 import {
   LAST_END_SNAPSHOT,
   ToolFailure,
+  commitSnapshotKey,
   createToolSupport,
   endSnapshotKey,
-  inputKey,
   loadSettings,
-  personaCall,
+  requireCurrentGoal,
+  runCall,
   startSnapshotKey,
   unwrapGit,
+  type RunAuthority,
+  type RunGuard,
   type ToolSupportOptions,
 } from './tool-support.js';
 
@@ -76,6 +78,47 @@ export function createCommitTools(options: CommitToolsOptions) {
   const { repo, workspaceRoot: root, fileLayer } = options;
   const now = options.now ?? (() => new Date().toISOString());
   const support = createToolSupport(options);
+  const guard: RunGuard = { root, bootId: options.bootId };
+
+  /**
+   * Keeps the Run's end Snapshot and its commit fact, which a Run Report later takes as its commit.
+   * A commit already recorded for the Run must be the same commit; a different one is refused.
+   */
+  async function recordFacts(
+    key: string,
+    record: ServerRecord,
+    runId: string,
+    facts: { end?: Snapshot; endTree: string; outcome: RunCommitOutcome },
+  ): Promise<void> {
+    const snapshots: ServerRecord['snapshots'] = { ...record.snapshots };
+    let changed = false;
+    if (facts.end !== undefined) {
+      snapshots[endSnapshotKey(runId)] = facts.end;
+      snapshots[LAST_END_SNAPSHOT] = facts.end;
+      changed = true;
+    }
+    const { outcome } = facts;
+    if (outcome.status !== 'no-changes') {
+      const commitKey = commitSnapshotKey(runId);
+      const recorded = record.snapshots[commitKey];
+      if (recorded !== undefined && recorded.head !== outcome.sha) {
+        throw new ToolFailure(
+          'E_INVALID_TRANSITION',
+          `Run ${runId} already has a different commit.`,
+        );
+      }
+      if (recorded === undefined) {
+        snapshots[commitKey] = {
+          id: facts.endTree,
+          head: outcome.sha,
+          created_at: now(),
+          paths: [],
+        };
+        changed = true;
+      }
+    }
+    if (changed) await support.commitRecord(key, { ...record, snapshots });
+  }
 
   /**
    * Commits the Run's diff. The end Snapshot is taken once per Run and kept, so a repeat call commits
@@ -83,25 +126,20 @@ export function createCommitTools(options: CommitToolsOptions) {
    */
   async function prepare(
     input: CommitPrepareInput,
+    authority: RunAuthority,
     record: ServerRecord,
   ): Promise<RunCommitOutcome> {
-    if (isStaleRun(record, { boot_id: options.bootId })) {
-      throw new ToolFailure(
-        'E_STALE_RUN',
-        `The Ticket record of ${input.key} belongs to another server boot.`,
-      );
-    }
-    if (record.state.run?.id !== input.run_id) {
-      throw new ToolFailure('E_STALE_RUN', `Run ${input.run_id} is not active for ${input.key}.`);
-    }
+    requireCurrentGoal(record, input.goal_id);
+    const runId = authority.runId;
     const startTree = treeOf(
-      record.snapshots[startSnapshotKey(input.run_id)],
-      `Run ${input.run_id} has no start Snapshot; call state_get to issue the Run first.`,
+      record.snapshots[startSnapshotKey(runId)],
+      `Run ${runId} has no start Snapshot; call state_get to issue the Run first.`,
     );
-    const endKey = endSnapshotKey(input.run_id);
+    const endKey = endSnapshotKey(runId);
     const recordedEnd = record.snapshots[endKey];
-    const end = recordedEnd ?? unwrapGit(await takeSnapshot(repo, { now }));
-    const endTree = treeOf(end, `Run ${input.run_id} has no end Snapshot.`);
+    const freshEnd =
+      recordedEnd === undefined ? unwrapGit(await takeSnapshot(repo, { now })) : undefined;
+    const endTree = treeOf(recordedEnd ?? freshEnd, `Run ${runId} has no end Snapshot.`);
     const settings = await loadSettings(root);
 
     const outcome = unwrapGit(
@@ -110,31 +148,27 @@ export function createCommitTools(options: CommitToolsOptions) {
         goalId: input.goal_id,
         phase: input.phase,
         summary: input.summary,
-        runId: input.run_id,
+        runId,
         goalFiles: await goalFilesOf(root, input.key, record, input.goal_id, fileLayer),
         startTree,
         endTree,
         protectedBranches: settings.git.protected,
       }),
     );
-    if (recordedEnd !== undefined) return outcome;
-    await support.commitRecord(input.key, {
-      ...record,
-      snapshots: { ...record.snapshots, [endKey]: end, [LAST_END_SNAPSHOT]: end },
+    await recordFacts(input.key, record, runId, {
+      ...(freshEnd === undefined ? {} : { end: freshEnd }),
+      endTree,
+      outcome,
     });
     return outcome;
   }
 
   async function commitPrepare(input: unknown): Promise<ToolEnvelope<RunCommitOutcome>> {
-    const envelope = await personaCall(
-      'commit_prepare',
-      input,
-      CommitPrepareInputSchema,
-      async (parsed) =>
-        ok(await support.withExistingRecord(parsed.key, (record) => prepare(parsed, record))),
-    );
-    await support.logRecordedCall(inputKey(input), 'commit_prepare', envelope);
-    return envelope;
+    return runCall(support, guard, input, {
+      tool: 'commit_prepare',
+      schema: CommitPrepareInputSchema,
+      body: async (parsed, authority, record) => ok(await prepare(parsed, authority, record)),
+    });
   }
 
   return { commit_prepare: commitPrepare };

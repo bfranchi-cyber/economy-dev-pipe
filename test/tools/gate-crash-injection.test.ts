@@ -124,7 +124,7 @@ async function setupTicket(root: string, run: string): Promise<string> {
     KEY,
     makeRecord({
       boot_id: 'boot-a',
-      state: { stage: 'spec', waits: ['gate_spec'] },
+      state: { stage: 'spec', waits: ['gate_spec'], runs: {} },
       config_digest: await calculateConfigDigest(root),
     }),
   );

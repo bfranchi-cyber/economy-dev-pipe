@@ -8,11 +8,13 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterEach, describe, expect, it } from 'vitest';
 import { createTicketTools } from '../../src/tools/ticket.js';
 import { createTempGitRepo, TEST_IDENTITY, type TempGitRepo } from '../support/git-repo.js';
+import { installPersonas } from '../support/run-fixtures.js';
 import {
   BOOT_ID,
   FakeTicketSource,
   NOW,
   REPO_ID,
+  editRecord,
   issueSpecRun,
   memlogFile,
   recordOf,
@@ -60,6 +62,25 @@ async function git(repo: TempGitRepo, args: readonly string[]): Promise<string> 
   return (await repo.git(args)).trim();
 }
 
+/**
+ * Moves the started Ticket to an implement:green Run R-1 for Goal G1, the only Run commit_prepare may
+ * serve, and installs the shipped personas the Persona guard reads. R-1's start Snapshot is kept.
+ */
+async function moveToImplementRun(repo: TempGitRepo, home: string): Promise<void> {
+  await installPersonas(repo.root);
+  await editRecord(home, 'PROJ-1', (record) => ({
+    ...record,
+    state: {
+      stage: 'implement:green',
+      waits: [],
+      runs: {
+        'R-1': { id: 'R-1', stage: 'implement:green', persona: 'implementer', boot_id: BOOT_ID },
+      },
+      cursor: { wave: 1, goal: 'G1', phase: 'green', goals: { G1: 'in_progress' } },
+    },
+  }));
+}
+
 describe('Expected demo: list, start, and a Run commits its own file alone', () => {
   it('lists the In Execution Tickets, starts one, and commits only the Run file', async () => {
     const repo = await openRepo();
@@ -78,7 +99,7 @@ describe('Expected demo: list, start, and a Run commits its own file alone', () 
 
     expect(await tools.start_ticket({ key: 'PROJ-1' })).toMatchObject({
       ok: true,
-      data: { type: 'run_persona', run: { id: 'R-1', stage: 'spec', persona: 'spec' } },
+      data: { type: 'run_persona', run: { id: 'R-1', stage: 'spec', persona: 'intake' } },
     });
     expect(await git(repo, ['branch', '--show-current'])).toBe('agentflow/PROJ-1');
     expect(existsSync(ticketJsonFile(repo.root, 'PROJ-1'))).toBe(true);
@@ -93,6 +114,7 @@ describe('Expected demo: list, start, and a Run commits its own file alone', () 
       },
     });
 
+    await moveToImplementRun(repo, home);
     await repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
     expect(
       await tools.commit_prepare({
@@ -118,6 +140,7 @@ describe('Expected demo: list, start, and a Run commits its own file alone', () 
     const home = await openHome();
     const tools = openTools(repo, home);
     await tools.start_ticket({ key: 'PROJ-1' });
+    await moveToImplementRun(repo, home);
     await repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
     await tools.commit_prepare({
       key: 'PROJ-1',

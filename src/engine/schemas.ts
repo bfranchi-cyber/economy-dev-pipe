@@ -62,7 +62,7 @@ const decisionsByGate = {
   correct_course: ['approve', 'edit', 'reject'],
   escalation: ['approve', 'edit', 'reject'],
   push: ['approve', 'edit_walkthrough', 'edit_rework', 'reject'],
-  ask_human: ['continue', 'escalate', 'edit_plan', 'stop', 'reopen_gate'],
+  ask_human: ['continue', 'escalate', 'edit_plan', 'stop', 'reopen_gate', 'strengthen_test'],
   confirm_action: ['approve', 'reject'],
 } as const satisfies { [K in GateKind]: readonly string[] };
 
@@ -307,15 +307,169 @@ export const CorrectCourseSchema = z
   .strict();
 export type CorrectCourse = z.infer<typeof CorrectCourseSchema>;
 
+/** A git object id: a lowercase SHA-1 (40 hex) or SHA-256 (64 hex) name. */
+export const GitObjectIdSchema = z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/);
+
+function isLiteralRepoPath(path: string): boolean {
+  if (path.startsWith('/') || path.startsWith(':') || /^[A-Za-z]:/.test(path)) return false;
+  if (path.includes('\\')) return false;
+  const segments = path.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    return false;
+  }
+  return segments[0] !== '.agentflow';
+}
+
+/**
+ * A repo-relative path written with `/`: literal (no magic pathspec, no `..`, no empty segment) and
+ * never inside `.agentflow/`, which no Snapshot or restore may touch (FR-43).
+ */
+export const RepoPathSchema = z.string().min(1).refine(isLiteralRepoPath, {
+  message: 'Path must be a relative literal path outside .agentflow/.',
+});
+
+/** A ref a discard creates: under `refs/agentflow/`, with no `..` traversal. */
+const RefNameSchema = z
+  .string()
+  .regex(/^refs\/agentflow\/[A-Za-z0-9._/-]+$/)
+  .refine((ref) => !ref.includes('..'), { message: 'Ref name must not contain "..".' });
+
+/**
+ * A Run as issued. `boot_id` is the server boot that issued it: a Run whose boot differs from the
+ * record's boot is an old-boot Run. A legacy Run without one is stamped at the load boundary only.
+ */
 export const RunSchema = z
   .object({
     id: z.string().min(1),
     stage: StageSchema,
     persona: z.string().min(1),
     started_at: IsoTimestampSchema.optional(),
+    boot_id: z.string().min(1),
   })
   .strict();
 export type Run = z.infer<typeof RunSchema>;
+
+/** A map whose every value must be filed under the id that the value itself carries. */
+function filedUnderOwnId<Value>(
+  valueSchema: z.ZodType<Value>,
+  idOf: (value: Value) => string,
+  noun: string,
+) {
+  return z.record(z.string().min(1), valueSchema).superRefine((values, context) => {
+    for (const [key, value] of Object.entries(values)) {
+      const id = idOf(value);
+      if (id !== key) {
+        context.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `${noun} ${id} is filed under ${key}.`,
+        });
+      }
+    }
+  });
+}
+
+/** The only active-Run authority: every Run keyed by its own id. */
+const RunsSchema = filedUnderOwnId(RunSchema, (run) => run.id, 'Run');
+
+export const RunResultKindSchema = z.enum([
+  'spec',
+  'plan',
+  'red',
+  'green',
+  'refactor',
+  'escalation',
+]);
+export type RunResultKind = z.infer<typeof RunResultKindSchema>;
+
+const resultKindByStage: Partial<Record<Stage, RunResultKind>> = {
+  spec: 'spec',
+  plan: 'plan',
+  'implement:red': 'red',
+  'implement:green': 'green',
+  'implement:refactor': 'refactor',
+  escalation: 'escalation',
+};
+
+/** The Persona-specific result a Run reports; its kind must match the Run's Stage. */
+export const RunResultSchema = z
+  .object({
+    kind: RunResultKindSchema,
+    goal: z.string().regex(IdPattern.goal).optional(),
+    scenario_ids: z.array(ScenarioIdSchema).default([]),
+    changed_paths: z.array(RepoPathSchema).default([]),
+  })
+  .strict();
+export type RunResult = z.infer<typeof RunResultSchema>;
+
+/** The commit a successful Run made, by commit sha and by the commit's tree id. */
+export const CommitFactSchema = z
+  .object({ sha: GitObjectIdSchema, tree: GitObjectIdSchema })
+  .strict();
+export type CommitFact = z.infer<typeof CommitFactSchema>;
+
+/** The end Snapshot of a Run, as `git/snapshot.ts` takes it. */
+export const RunSnapshotSchema = z
+  .object({
+    id: GitObjectIdSchema,
+    head: GitObjectIdSchema,
+    created_at: IsoTimestampSchema,
+    paths: z.array(z.string().min(1)),
+  })
+  .strict();
+export type RunSnapshot = z.infer<typeof RunSnapshotSchema>;
+
+const RunFailureSchema = z
+  .object({
+    id: z.string().optional(),
+    file_path: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .strict();
+
+/** Stages whose status 0 must come with a commit and its end Snapshot (B6 verification). */
+export function requiresCommit(stage: Stage): boolean {
+  return stage.startsWith('implement:') || stage === 'escalation';
+}
+
+/**
+ * A full Run Report, stored by Run id once it is validated. A commit and its end Snapshot are
+ * recorded together, and the commit's tree is the end Snapshot's tree.
+ */
+export const RunReportSchema = z
+  .object({
+    run_id: z.string().min(1),
+    stage: StageSchema,
+    persona: z.string().min(1),
+    status: StatusCodeSchema,
+    summary: z.string().optional(),
+    reason: z.string().optional(),
+    failure: RunFailureSchema.optional(),
+    result: RunResultSchema.optional(),
+    commit: CommitFactSchema.optional(),
+    end_snapshot: RunSnapshotSchema.optional(),
+  })
+  .strict()
+  .superRefine((report, context) => {
+    const addIssue = (path: string, message: string) =>
+      context.addIssue({ code: 'custom', path: [path], message });
+    if (report.result && report.result.kind !== resultKindByStage[report.stage]) {
+      addIssue('result', `Result kind ${report.result.kind} does not match ${report.stage}.`);
+    }
+    if ((report.commit === undefined) !== (report.end_snapshot === undefined)) {
+      addIssue('commit', 'The commit and the end Snapshot must be recorded together.');
+    }
+    if (report.commit && report.end_snapshot && report.commit.tree !== report.end_snapshot.id) {
+      addIssue('commit', 'The commit tree must equal the end Snapshot tree.');
+    }
+    if (report.status === 0 && requiresCommit(report.stage) && report.commit === undefined) {
+      addIssue('commit', `Status 0 for ${report.stage} needs its commit and end Snapshot.`);
+    }
+  });
+export type RunReport = z.infer<typeof RunReportSchema>;
+
+/** Stored Run Reports, keyed by the Run id each one reports. */
+const RunReportsSchema = filedUnderOwnId(RunReportSchema, (report) => report.run_id, 'Run Report');
 
 const RunReportEventSchema = z
   .object({
@@ -324,14 +478,7 @@ const RunReportEventSchema = z
     status: StatusCodeSchema,
     summary: z.string().optional(),
     reason: z.string().optional(),
-    failure: z
-      .object({
-        id: z.string().optional(),
-        file_path: z.string().optional(),
-        message: z.string().optional(),
-      })
-      .strict()
-      .optional(),
+    failure: RunFailureSchema.optional(),
   })
   .strict();
 
@@ -356,6 +503,7 @@ export const EventSchema = z.discriminatedUnion('type', [
       goal: z.string().min(1),
       result: z.enum(['none', 'wrong_reason', 'other_anomaly']),
       payload: z.string().optional(),
+      failure: RunFailureSchema.optional(),
     })
     .strict(),
   z
@@ -401,9 +549,17 @@ export const EventSchema = z.discriminatedUnion('type', [
 ]);
 export type Event = z.infer<typeof EventSchema>;
 
+/**
+ * The Goal cursor. `wave` is the 1-based Wave the cursor serves, `goals` holds only that Wave's Goals, and
+ * `waves` is the whole schedule (one array of Goal ids per Wave, in order). Absent `waves` means no schedule.
+ */
 const GoalCursorSchema = z
   .object({
     wave: z.number().int().positive(),
+    waves: z
+      .array(z.array(z.string().min(1)).min(1))
+      .min(1)
+      .optional(),
     goal: z.string().min(1),
     phase: GoalPhaseSchema,
     goals: z.record(z.string().min(1), GoalStatusSchema),
@@ -425,7 +581,7 @@ const LastReportSchema = z
 export const StateSchema = z
   .object({
     stage: StageSchema,
-    run: RunSchema.optional(),
+    runs: RunsSchema.default({}),
     cursor: GoalCursorSchema.optional(),
     waits: z.array(WaitReasonSchema).default([]),
     counters: CountersSchema.optional(),
@@ -443,6 +599,8 @@ export const StateSchema = z
       .optional(),
     spec_or_plan: z.enum(['spec', 'plan']).optional(),
     reopen_stage: z.enum(['spec', 'plan', 'correct_course']).optional(),
+    /** The reason of the Ask Human now open, so its directive can name it; cleared when its Gate completes. */
+    ask_reason: AskHumanReasonSchema.optional(),
     stopped_reason: z.string().min(1).optional(),
   })
   .strict();
@@ -487,13 +645,76 @@ export const PendingGateSchema = z
   .strict();
 export type PendingGate = z.infer<typeof PendingGateSchema>;
 
-export const PendingEffectSchema = z
+/** The journal kinds that restore or discard git state: each must carry its typed payload. */
+export const TypedEffectKinds = ['discard_ref', 'restore_snapshot'] as const;
+
+export const DiscardRefPayloadSchema = z
   .object({
-    kind: z.string().min(1),
-    key: z.string().min(1),
-    done: z.boolean().optional(),
+    run_id: z.string().min(1),
+    tree: GitObjectIdSchema,
+    ref: RefNameSchema,
   })
   .strict();
+export type DiscardRefPayload = z.infer<typeof DiscardRefPayloadSchema>;
+
+export const RestoreSnapshotPayloadSchema = z
+  .object({
+    run_id: z.string().min(1),
+    snapshot: GitObjectIdSchema,
+    paths: z.array(RepoPathSchema),
+  })
+  .strict()
+  .superRefine(({ paths }, context) => {
+    if (new Set(paths).size !== paths.length) {
+      context.addIssue({
+        code: 'custom',
+        path: ['paths'],
+        message: 'Restore paths must be unique.',
+      });
+    }
+  });
+export type RestoreSnapshotPayload = z.infer<typeof RestoreSnapshotPayloadSchema>;
+
+const PendingEffectFields = {
+  key: z.string().min(1),
+  done: z.boolean().optional(),
+};
+
+const PendingDiscardRefSchema = z
+  .object({
+    kind: z.literal('discard_ref'),
+    payload: DiscardRefPayloadSchema,
+    ...PendingEffectFields,
+  })
+  .strict();
+
+const PendingRestoreSnapshotSchema = z
+  .object({
+    kind: z.literal('restore_snapshot'),
+    payload: RestoreSnapshotPayloadSchema,
+    ...PendingEffectFields,
+  })
+  .strict();
+
+/** A generic legacy row. A typed kind without its payload is refused, never guessed. */
+const PendingGenericEffectSchema = z
+  .object({
+    kind: z
+      .string()
+      .min(1)
+      .refine((kind) => !(TypedEffectKinds as readonly string[]).includes(kind), {
+        message: 'A discard_ref or restore_snapshot row must carry its payload.',
+      }),
+    ...PendingEffectFields,
+  })
+  .strict();
+
+export const PendingEffectSchema = z.union([
+  PendingDiscardRefSchema,
+  PendingRestoreSnapshotSchema,
+  PendingGenericEffectSchema,
+]);
+export type PendingEffect = z.infer<typeof PendingEffectSchema>;
 
 const SnapshotSchema = z
   .object({
@@ -575,6 +796,40 @@ const LastAdvanceSchema = z
   })
   .strict();
 
+/**
+ * A Scenario whose expectation a human overrode at a triage anomaly Ask Human. Written only from that Gate's
+ * own `continue` decision; `gate_record_id` names the GateRecord that carries it, and `effective_expectation`
+ * replaces the Plan's tag for triage only. The Plan itself is never edited.
+ */
+export const OverrideSchema = z
+  .object({
+    scenario_id: ScenarioIdSchema,
+    gate_record_id: z.string().regex(IdPattern.gateRecord),
+    effective_expectation: z.enum(['new', 'change', 'existing']),
+    problem: z.string().min(1),
+  })
+  .strict();
+export type Override = z.infer<typeof OverrideSchema>;
+
+/** The anomalies a triage found and left for the human: the server writes them, the Gate decision only reads them. */
+export const PendingTriageSchema = z
+  .object({
+    goal: z.string().min(1),
+    findings: z
+      .array(
+        z
+          .object({
+            scenario_id: ScenarioIdSchema.optional(),
+            goal: z.string().min(1),
+            problem: z.string().min(1),
+          })
+          .strict(),
+      )
+      .min(1),
+  })
+  .strict();
+export type PendingTriage = z.infer<typeof PendingTriageSchema>;
+
 export const RecordSchema = z
   .object({
     state: StateSchema,
@@ -588,8 +843,10 @@ export const RecordSchema = z
     config_digest: RecordHashSchema,
     gate_records: z.array(GateRecordSchema),
     pending_gates: z.array(PendingGateSchema).default([]),
-    run_reports: z.record(z.string().min(1), z.unknown()),
+    run_reports: RunReportsSchema,
     snapshots: z.record(z.string().min(1), SnapshotSchema),
+    overrides: z.record(z.string().min(1), OverrideSchema).default({}),
+    pending_triage: PendingTriageSchema.optional(),
   })
   .strict();
 export type ServerRecord = z.infer<typeof RecordSchema>;

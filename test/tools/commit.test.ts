@@ -1,44 +1,52 @@
 import { readFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
+import { getRepoPaths } from '../../src/workspace/paths.js';
+import { createCommitTools } from '../../src/tools/commit.js';
 import {
-  createTicketHarness,
-  disposeTicketHarnesses,
-  issueSpecRun,
+  GOAL_CURSOR,
+  RUN_KEY,
+  RUN_REPO_ID,
+  createRunHarness,
+  disposeRunHarnesses,
+  persist,
   recordOf,
-  toolCallsFile,
-  type TicketHarness,
-} from '../support/ticket-harness.js';
+  runOf,
+  runToolOptions,
+  seedGreenRun,
+  seedRecord,
+  startSnapshotFor,
+  type RunHarness,
+} from '../support/run-fixtures.js';
 
-afterEach(disposeTicketHarnesses);
+afterEach(disposeRunHarnesses);
 
-const KEY = 'PROJ-1';
-
-/** The commit_prepare input for the Run R-1 that start_ticket issued. */
-const FIRST_RUN_COMMIT = {
-  key: KEY,
+const COMMIT_INPUT = {
+  key: RUN_KEY,
   run_id: 'R-1',
   goal_id: 'G1',
-  phase: 'implement',
+  phase: 'green',
   summary: 'Add the feature',
 } as const;
 
-async function startedHarness(): Promise<TicketHarness> {
-  const harness = await createTicketHarness();
-  const started = await harness.tools.start_ticket({ key: KEY });
-  expect(started).toMatchObject({ ok: true, data: { type: 'run_persona', run: { id: 'R-1' } } });
-  return harness;
-}
-
-async function head(harness: TicketHarness): Promise<string> {
+async function head(harness: RunHarness): Promise<string> {
   return (await harness.repo.git(['rev-parse', 'HEAD'])).trim();
 }
 
+async function committedPaths(harness: RunHarness): Promise<string> {
+  return (await harness.repo.git(['show', '--name-only', '--format=', 'HEAD'])).trim();
+}
+
+function commitTools(harness: RunHarness) {
+  return createCommitTools(runToolOptions(harness));
+}
+
 describe('commit_prepare', () => {
-  it('commits only the Run diff, with the subject line, the Run trailer and a warning for files outside the Goal', async () => {
-    const harness = await startedHarness();
+  it('commits only the Run diff with its subject and trailer, and records the commit and end Snapshot facts', async () => {
+    const harness = await createRunHarness();
+    await seedGreenRun(harness);
     await harness.repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
 
-    const result = await harness.tools.commit_prepare(FIRST_RUN_COMMIT);
+    const result = await commitTools(harness).commit_prepare(COMMIT_INPUT);
 
     expect(result).toMatchObject({
       ok: true,
@@ -49,131 +57,102 @@ describe('commit_prepare', () => {
       },
     });
     expect((await harness.repo.git(['log', '-1', '--format=%s'])).trim()).toBe(
-      'PROJ-1 G1 implement: Add the feature',
+      'PROJ-1 G1 green: Add the feature',
     );
     expect(await harness.repo.git(['log', '-1', '--format=%B'])).toContain('Agentflow-Run: R-1');
-    expect((await harness.repo.git(['show', '--name-only', '--format=', 'HEAD'])).trim()).toBe(
-      'src/feature.ts',
-    );
-  });
-
-  it('records the Run end Snapshot and moves the last end pointer to it', async () => {
-    const harness = await startedHarness();
-    await harness.repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
-
-    await harness.tools.commit_prepare(FIRST_RUN_COMMIT);
-    const record = await recordOf(harness.home, KEY);
-
+    const record = await recordOf(harness, RUN_KEY);
     expect(record.snapshots['R-1:end']).toMatchObject({ paths: ['src/feature.ts'] });
     expect(record.snapshots.last_end).toEqual(record.snapshots['R-1:end']);
+    expect(record.snapshots['R-1:commit']).toMatchObject({
+      head: await head(harness),
+      id: record.snapshots['R-1:end']?.id,
+    });
   });
 
-  it('refuses a Run that is not active with E_STALE_RUN and commits nothing', async () => {
-    const harness = await startedHarness();
+  it('refuses a Persona without commit_prepare, before any commit is made', async () => {
+    const harness = await createRunHarness();
+    await seedRecord(harness, RUN_KEY, {
+      stage: 'spec',
+      runs: [runOf({ id: 'R-1', stage: 'spec', persona: 'intake' })],
+      snapshots: await startSnapshotFor(harness, 'R-1'),
+    });
     await harness.repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
     const before = await head(harness);
 
-    const result = await harness.tools.commit_prepare({ ...FIRST_RUN_COMMIT, run_id: 'R-9' });
+    const result = await commitTools(harness).commit_prepare(COMMIT_INPUT);
 
-    expect(result).toMatchObject({ ok: false, error: { code: 'E_STALE_RUN' } });
+    expect(result).toMatchObject({ ok: false, error: { code: 'E_NOT_AUTHORIZED' } });
+    expect(await head(harness)).toBe(before);
+  });
+
+  it('refuses an unknown Run, or a Goal that is not the current one, with E_STALE_RUN and commits nothing', async () => {
+    const harness = await createRunHarness();
+    await seedGreenRun(harness);
+    await harness.repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
+    const before = await head(harness);
+    const tools = commitTools(harness);
+
+    const unknownRun = await tools.commit_prepare({ ...COMMIT_INPUT, run_id: 'R-9' });
+    const otherGoal = await tools.commit_prepare({ ...COMMIT_INPUT, goal_id: 'G9' });
+
+    expect(unknownRun).toMatchObject({ ok: false, error: { code: 'E_STALE_RUN' } });
+    expect(otherGoal).toMatchObject({ ok: false, error: { code: 'E_STALE_RUN' } });
     expect(await head(harness)).toBe(before);
   });
 
   it('refuses a protected branch with E_PROTECTED_BRANCH and commits nothing', async () => {
-    const harness = await startedHarness();
+    const harness = await createRunHarness();
+    await seedGreenRun(harness);
     await harness.repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
     await harness.repo.git(['switch', 'main']);
     const before = await head(harness);
 
-    const result = await harness.tools.commit_prepare(FIRST_RUN_COMMIT);
+    const result = await commitTools(harness).commit_prepare(COMMIT_INPUT);
 
     expect(result).toMatchObject({ ok: false, error: { code: 'E_PROTECTED_BRANCH' } });
     expect(await head(harness)).toBe(before);
   });
 
-  it('is repeatable for the same Run and returns the commit already made', async () => {
-    const harness = await startedHarness();
+  it('is repeatable for the same Run, returns the commit already made and keeps the same recorded facts', async () => {
+    const harness = await createRunHarness();
+    await seedGreenRun(harness);
     await harness.repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
-    const first = await harness.tools.commit_prepare(FIRST_RUN_COMMIT);
+    const tools = commitTools(harness);
+    const first = await tools.commit_prepare(COMMIT_INPUT);
     const sha = await head(harness);
+    const factsAfterFirst = (await recordOf(harness, RUN_KEY)).snapshots['R-1:commit'];
 
-    const repeat = await harness.tools.commit_prepare(FIRST_RUN_COMMIT);
+    const repeat = await tools.commit_prepare(COMMIT_INPUT);
 
     expect(first).toMatchObject({ ok: true, data: { status: 'committed', sha } });
     expect(repeat).toEqual({ ok: true, data: { status: 'already-committed', sha } });
     expect(await head(harness)).toBe(sha);
+    expect((await recordOf(harness, RUN_KEY)).snapshots['R-1:commit']).toEqual(factsAfterFirst);
   });
 
-  it('refuses a call without a Run id as Persona-only and logs the refusal on the Ticket', async () => {
-    const harness = await startedHarness();
-    const conductorInput = {
-      key: KEY,
-      goal_id: 'G1',
-      phase: 'implement',
-      summary: 'Add the feature',
-    };
-
-    const result = await harness.tools.commit_prepare(conductorInput);
-    const log = await readFile(toolCallsFile(harness.home, KEY), 'utf8');
-
-    expect(result).toMatchObject({ ok: false, error: { code: 'E_NOT_AUTHORIZED' } });
-    expect(log).toContain('commit_prepare');
-    expect(log).toContain('E_NOT_AUTHORIZED');
-  });
-
-  it('never commits a change under .agentflow/, which no Snapshot includes', async () => {
-    const harness = await startedHarness();
-    await harness.repo.writeFile('.agentflow/tickets/PROJ-1/notes.md', 'pipeline note\n');
+  it('does not commit a hand edit made between Runs, which the next Run leaves uncommitted', async () => {
+    const harness = await createRunHarness();
+    await seedGreenRun(harness);
     await harness.repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
-
-    const result = await harness.tools.commit_prepare(FIRST_RUN_COMMIT);
-
-    expect(result).toMatchObject({
-      ok: true,
-      data: { status: 'committed', paths: ['src/feature.ts'] },
-    });
-    expect((await harness.repo.git(['show', '--name-only', '--format=', 'HEAD'])).trim()).toBe(
-      'src/feature.ts',
-    );
-  });
-
-  it('reports no-changes, and commits nothing, when the Run changed no file', async () => {
-    const harness = await startedHarness();
-    const before = await head(harness);
-
-    const result = await harness.tools.commit_prepare(FIRST_RUN_COMMIT);
-
-    expect(result).toMatchObject({ ok: true, data: { status: 'no-changes' } });
-    expect(await head(harness)).toBe(before);
-  });
-});
-
-describe('attribution across Runs', () => {
-  it('a hand edit made between Runs is not committed by the next Run and is reported at its start', async () => {
-    const harness = await startedHarness();
-    await harness.repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
-    await harness.tools.commit_prepare(FIRST_RUN_COMMIT);
+    await commitTools(harness).commit_prepare(COMMIT_INPUT);
 
     await harness.repo.writeFile('notes.txt', 'hand edit between Runs\n');
-    await issueSpecRun(harness.home, KEY, 'R-2');
-    const reported = await harness.tools.state_get({ key: KEY });
-
-    expect(reported).toMatchObject({
-      ok: true,
-      data: { type: 'open_gate', kind: 'ask_human', reason: 'unattributed_change' },
+    const record = await recordOf(harness, RUN_KEY);
+    await persist(harness, RUN_KEY, {
+      ...record,
+      state: {
+        stage: 'implement:green',
+        runs: { 'R-2': runOf({ id: 'R-2', stage: 'implement:green', persona: 'implementer' }) },
+        waits: [],
+        cursor: GOAL_CURSOR,
+      },
+      snapshots: { ...record.snapshots, ...(await startSnapshotFor(harness, 'R-2')) },
     });
-
-    // The human answers the Ask Human and the Ticket returns to spec, where the next Run is issued.
-    await issueSpecRun(harness.home, KEY, 'R-3');
-    expect(await harness.tools.state_get({ key: KEY })).toMatchObject({
-      ok: true,
-      data: { type: 'run_persona', run: { id: 'R-3' } },
-    });
-
     await harness.repo.writeFile('src/second.ts', 'export const second = 2;\n');
-    const committed = await harness.tools.commit_prepare({
-      ...FIRST_RUN_COMMIT,
-      run_id: 'R-3',
+
+    const committed = await commitTools(harness).commit_prepare({
+      ...COMMIT_INPUT,
+      run_id: 'R-2',
       summary: 'Add the second file',
     });
 
@@ -181,9 +160,38 @@ describe('attribution across Runs', () => {
       ok: true,
       data: { status: 'committed', paths: ['src/second.ts'] },
     });
-    expect((await harness.repo.git(['show', '--name-only', '--format=', 'HEAD'])).trim()).toBe(
-      'src/second.ts',
-    );
+    expect(await committedPaths(harness)).toBe('src/second.ts');
     expect(await harness.repo.git(['status', '--porcelain'])).toContain('?? notes.txt');
+  });
+
+  it('reports no-changes, and commits nothing, when the Run changed no file', async () => {
+    const harness = await createRunHarness();
+    await seedGreenRun(harness);
+    const before = await head(harness);
+
+    const result = await commitTools(harness).commit_prepare(COMMIT_INPUT);
+
+    expect(result).toMatchObject({ ok: true, data: { status: 'no-changes' } });
+    expect(await head(harness)).toBe(before);
+    expect((await recordOf(harness, RUN_KEY)).snapshots['R-1:commit']).toBeUndefined();
+  });
+
+  it('never commits a change under .agentflow/, and logs a refused call on the Ticket', async () => {
+    const harness = await createRunHarness();
+    await seedGreenRun(harness);
+    await harness.repo.writeFile('.agentflow/tickets/PROJ-1/notes.md', 'pipeline note\n');
+    await harness.repo.writeFile('src/feature.ts', 'export const feature = 1;\n');
+
+    const result = await commitTools(harness).commit_prepare(COMMIT_INPUT);
+    const refused = await commitTools(harness).commit_prepare({ ...COMMIT_INPUT, run_id: 'R-9' });
+    const log = await readFile(getRepoPaths(harness.home, RUN_REPO_ID, RUN_KEY).toolCalls, 'utf8');
+
+    expect(result).toMatchObject({
+      ok: true,
+      data: { status: 'committed', paths: ['src/feature.ts'] },
+    });
+    expect(await committedPaths(harness)).toBe('src/feature.ts');
+    expect(refused).toMatchObject({ ok: false, error: { code: 'E_STALE_RUN' } });
+    expect(log).toContain('E_STALE_RUN');
   });
 });

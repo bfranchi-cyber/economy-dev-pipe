@@ -8,11 +8,11 @@ import {
   type Effect,
   type ServerRecord,
   type Stage,
-  type State,
   type ToolEnvelope,
 } from '../engine/schemas.js';
 import type { Environment } from '../run/env-profiles.js';
 import { createGitRunner } from '../git/git.js';
+import { pinStartSnapshot } from '../git/restore.js';
 import { createRepo, type Repo } from '../git/repo.js';
 import { takeSnapshot, type Snapshot } from '../git/snapshot.js';
 import type { TicketSource } from '../remote/jira.js';
@@ -30,7 +30,8 @@ import {
   type PendingGateView,
 } from './gate.js';
 import { createLifecycleTools } from './lifecycle.js';
-import { createStateTools, type Directive } from './state.js';
+import { createStateTools, type Directive, type StateToolsOptions } from './state.js';
+import type { StageRunners } from './chain.js';
 import { listTicketKeys } from './ticket-folders.js';
 import {
   BASELINE_SNAPSHOT,
@@ -61,8 +62,25 @@ export type TicketGateOptions = Pick<
 >;
 export type GateTools = ReturnType<typeof createGateTools>;
 
+/**
+ * Two interposition points a test uses to simulate a concurrent writer and a crash. They are not a production
+ * permission path: the server never sets them, and they change no rule, only when a test may act.
+ */
+export interface InternalSeams {
+  /** Runs after a plan is made and before its journal commit, so a test can change the record it compares. */
+  beforeJournal?: (key: string) => Promise<void>;
+  /** Replaces effect execution, so a test can stop the server after the journal row is durable. */
+  executeEffect?: (
+    effect: Parameters<NonNullable<StateToolsOptions['executeEffect']>>[0],
+  ) => Promise<void>;
+}
+
 export interface TicketToolsOptions {
   home: string;
+  /** Injected runner calls for the server stages (tests only); the real runners when absent. */
+  stageRunners?: StageRunners;
+  /** Internal test seams at the journal's compare-and-set and effect execution; absent in production. */
+  internal?: InternalSeams;
   repoId: string;
   bootId: string;
   /** The repository whose working tree, Feature Branches, config and Ticket Workspace are used. */
@@ -97,6 +115,8 @@ export type StartResult = Directive | TicketListing | PendingGateView | GateDeci
 export interface TicketContext {
   readonly home: string;
   readonly repoId: string;
+  /** The server boot that issues any Run a lifecycle decision creates. */
+  readonly bootId: string;
   readonly workspaceRoot: string;
   readonly fileLayer: FileLayer | undefined;
   readonly now: () => string;
@@ -145,6 +165,13 @@ export function createTicketTools(options: TicketToolsOptions) {
     repoId,
     bootId,
     workspaceRoot: root,
+    ...(options.stageRunners === undefined ? {} : { stageRunners: options.stageRunners }),
+    ...(options.internal?.beforeJournal === undefined
+      ? {}
+      : { beforeJournal: options.internal.beforeJournal }),
+    ...(options.internal?.executeEffect === undefined
+      ? {}
+      : { executeEffect: options.internal.executeEffect }),
     repo,
     now,
     ids,
@@ -192,7 +219,7 @@ export function createTicketTools(options: TicketToolsOptions) {
       initial.state,
       { type: 'start_ticket', ticket_key: key },
       DEFAULT_GRAPH,
-      { now: now(), ids },
+      { now: now(), ids, boot_id: bootId },
     );
     const effect = decision.effects[0];
     if (decision.error || !decision.row_id || effect?.type !== 'run_persona') {
@@ -201,20 +228,21 @@ export function createTicketTools(options: TicketToolsOptions) {
         decision.error?.message ?? 'Starting the Ticket did not issue a Run.',
       );
     }
-    const state: State = { ...decision.state, run: effect.run };
     await appendMemlog(
       memlog,
       {
         timestamp: now(),
         row_id: decision.row_id,
-        message: `Started ${key} at ${state.stage} with Run ${effect.run.id}.`,
+        message: `Started ${key} at ${decision.state.stage} with Run ${effect.run.id}.`,
       },
       fileLayer,
     );
-    // The first Run starts from the baseline: nothing has changed since start_ticket took it.
+    // The first Run starts from the baseline: nothing has changed since start_ticket took it. The
+    // baseline is pinned before the record that issues the Run is committed.
+    unwrapGit(await pinStartSnapshot(repo, key, effect.run.id, baseline.id));
     const record = await support.commitRecord(key, {
       ...initial,
-      state,
+      state: decision.state,
       snapshots: { ...initial.snapshots, [startSnapshotKey(effect.run.id)]: baseline },
       memlog_entries: await memlogEntryCount(memlog, fileLayer),
     });
@@ -224,6 +252,7 @@ export function createTicketTools(options: TicketToolsOptions) {
   const context: TicketContext = {
     home,
     repoId,
+    bootId,
     workspaceRoot: root,
     fileLayer,
     now,

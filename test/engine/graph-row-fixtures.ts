@@ -1,9 +1,26 @@
 import { decide } from '../../src/engine/decide.js';
-import { StateSchema, type Event, type State } from '../../src/engine/schemas.js';
+import {
+  GoalPhaseSchema,
+  StateSchema,
+  type Event,
+  type GoalPhase,
+  type GoalStatus,
+  type Stage,
+  type State,
+} from '../../src/engine/schemas.js';
 import { DEFAULT_GRAPH, type GraphRow } from '../../src/engine/stage-graph.js';
 
 const now = '2026-11-17T12:00:00.000Z';
 const ids = () => 'R-next';
+export const bootId = 'boot-1';
+
+const cursorEvents: readonly string[] = [
+  'check_result',
+  'triage_result',
+  'trace_result',
+  'validate_result',
+  'escalation_result',
+];
 
 export function sourceStage(row: GraphRow): State['stage'] {
   if (Array.isArray(row.from)) return row.from[0] as State['stage'];
@@ -11,41 +28,36 @@ export function sourceStage(row: GraphRow): State['stage'] {
   return row.from as State['stage'];
 }
 
+function goalPhaseOf(row: GraphRow, stage: Stage): GoalPhase {
+  if (stage.startsWith('implement:'))
+    return GoalPhaseSchema.parse(stage.slice('implement:'.length));
+  return row.condition.startsWith('after_refactor') ? 'refactor' : 'green';
+}
+
+function goalsFor(row: GraphRow): Record<string, GoalStatus> {
+  if (row.id === 'G-8') return { G1: 'in_progress', G2: 'pending' };
+  if (row.id === 'G-17') return { G1: 'in_progress', G2: 'checked' };
+  return { G1: 'in_progress' };
+}
+
 export function makeState(row: GraphRow): State {
   const stage = sourceStage(row);
-  const goalPhase = stage.startsWith('implement:')
-    ? (stage.split(':')[1] as 'red' | 'triage' | 'green' | 'refactor')
-    : 'green';
-  const goals =
-    row.id === 'G-8' || row.id === 'G-17'
-      ? { G1: row.id === 'G-17' ? 'checked' : 'in_progress', G2: 'pending' }
-      : row.id === 'G-18'
-        ? { G1: 'checked' }
-        : { G1: 'in_progress' };
-  const lastReportRow = row.id === 'G-14' || row.id === 'G-15' ? 'G-13' : 'G-16';
+  const persona = DEFAULT_GRAPH.stages[stage].persona ?? 'implementer';
+  const needsCursor = stage.startsWith('implement:') || cursorEvents.includes(row.event);
   return StateSchema.parse({
     stage,
     ...(row.event === 'run_report'
-      ? {
-          run: {
-            id: 'R-active',
-            stage,
-            persona: DEFAULT_GRAPH.stages[stage].persona ?? 'developer',
-          },
-        }
+      ? { runs: { 'R-active': { id: 'R-active', stage, persona, boot_id: bootId } } }
       : {}),
-    ...(stage.startsWith('implement:') ||
-    row.condition.startsWith('status_0_') ||
-    row.event === 'check_result'
-      ? { cursor: { wave: 1, goal: 'G1', phase: goalPhase, goals } }
-      : {}),
-    ...(row.event === 'check_result'
+    ...(needsCursor
       ? {
-          last_report: {
-            run_id: 'R-prior',
-            status: 0,
-            row_id: row.condition.startsWith('after_green') ? 'G-13' : lastReportRow,
-            effects: [],
+          cursor: {
+            wave: 1,
+            // G-57 needs a schedule with a next Wave; every other row's Plan has a single Wave.
+            ...(row.id === 'G-57' ? { waves: [['G1'], ['G2']] } : {}),
+            goal: 'G1',
+            phase: goalPhaseOf(row, stage),
+            goals: goalsFor(row),
           },
         }
       : {}),
@@ -53,6 +65,8 @@ export function makeState(row: GraphRow): State {
       ? { pending_action: row.id === 'G-53' ? 'stop' : row.id === 'G-54' ? 'skip' : 'restart' }
       : {}),
     ...(row.id === 'G-56' ? { previous_stage: 'spec', pending_action: 'stop' } : {}),
+    // G-58 is a triage anomaly's decision: the open Ask Human is that reason.
+    ...(row.id === 'G-58' ? { ask_reason: 'triage_anomaly' } : {}),
     ...(row.id === 'G-45' ? { previous_stage: 'implement:green' } : {}),
     ...(row.id === 'G-42' ? { spec_or_plan: 'spec' } : {}),
     ...(row.id === 'G-49' ? { reopen_stage: 'spec', waits: ['ask_human'] } : {}),
@@ -91,6 +105,15 @@ export function makeEvent(row: GraphRow): Event {
             : row.condition === 'wrong_reason_failure'
               ? 'wrong_reason'
               : 'other_anomaly',
+        ...(row.condition === 'wrong_reason_failure'
+          ? {
+              failure: {
+                id: 'S1.1.1 rejects an empty Ticket',
+                file_path: 'test/ticket.test.ts',
+                message: 'Cannot find module ./ticket',
+              },
+            }
+          : {}),
       };
     case 'check_result':
       return { type: 'check_result', result: row.condition.includes('fail') ? 'fail' : 'pass' };
@@ -132,6 +155,10 @@ export function makeEvent(row: GraphRow): Event {
   }
 }
 
+export function decideInputs() {
+  return { now, ids, boot_id: bootId };
+}
+
 export function decideRow(row: GraphRow) {
-  return decide(makeState(row), makeEvent(row), DEFAULT_GRAPH, { now, ids });
+  return decide(makeState(row), makeEvent(row), DEFAULT_GRAPH, decideInputs());
 }

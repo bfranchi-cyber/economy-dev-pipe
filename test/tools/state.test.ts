@@ -9,6 +9,7 @@ import { makeRecord } from '../store/record-fixtures.js';
 import { writeDocument } from '../../src/workspace/documents.js';
 import { calculateConfigDigest } from '../../src/workspace/config-digest.js';
 import { putBlob } from '../../src/store/blobs.js';
+import type { Stage, StatusCode } from '../../src/engine/schemas.js';
 
 const directories: string[] = [];
 
@@ -24,6 +25,30 @@ function recordPath(home: string): string {
 
 function memlogEntryCount(memlog: string): number {
   return memlog.split('\n').filter((line) => line === '---').length;
+}
+
+/**
+ * Stores the Run Report a Persona's run_report tool would store, so state_advance can read it. The
+ * caller names the Run; the report carries no chat-supplied status, only the one stored here.
+ */
+async function storeReport(
+  home: string,
+  repoId: string,
+  runId: string,
+  status: StatusCode = 0,
+  stage: Stage = 'spec',
+): Promise<void> {
+  const loaded = await loadRecord(home, repoId, FAKE_TICKET_KEY);
+  if (!loaded.ok) throw new Error(loaded.error.message);
+  const record = loaded.data;
+  const saved = await commitRecord(home, repoId, FAKE_TICKET_KEY, {
+    ...record,
+    run_reports: {
+      ...record.run_reports,
+      [runId]: { run_id: runId, stage, persona: 'intake', status },
+    },
+  });
+  if (!saved.ok) throw new Error(saved.error.message);
 }
 
 describe('state tools', () => {
@@ -58,11 +83,11 @@ describe('state tools', () => {
     const tools = createStateTools({ home, repoId: 'repo-a', bootId: 'boot-a' });
     const directive = await tools.state_get({ key: FAKE_TICKET_KEY });
     if (!directive.ok || directive.data.type !== 'run_persona') throw new Error('Expected a Run');
+    await storeReport(home, 'repo-a', directive.data.run.id);
 
     const result = await tools.state_advance({
       key: FAKE_TICKET_KEY,
-      run: directive.data.run,
-      status: 0,
+      report_run_id: directive.data.run.id,
     });
     const next = await tools.state_get({ key: FAKE_TICKET_KEY });
     const record = await readFile(recordPath(home), 'utf8');
@@ -94,14 +119,13 @@ describe('state tools', () => {
 
     const result = await newTools.state_advance({
       key: FAKE_TICKET_KEY,
-      run: directive.data.run,
-      status: 0,
+      report_run_id: directive.data.run.id,
     });
 
     expect(result).toMatchObject({ ok: false, error: { code: 'E_STALE_RUN' } });
   });
 
-  it('lets a restarted server re-issue the outstanding Run under its boot and then accept the report', async () => {
+  it('discards an earlier boot Run under a new id rather than adopting it, then accepts that Run report', async () => {
     const home = await createHome();
     const oldTools = createStateTools({
       home,
@@ -114,13 +138,16 @@ describe('state tools', () => {
     const restarted = createStateTools({ home, repoId: 'repo-a', bootId: 'boot-new' });
 
     const reissued = await restarted.state_get({ key: FAKE_TICKET_KEY });
+    if (!reissued.ok || reissued.data.type !== 'run_persona') throw new Error('Expected a Run');
+    const freshId = reissued.data.run.id;
+    await storeReport(home, 'repo-a', freshId);
     const advanced = await restarted.state_advance({
       key: FAKE_TICKET_KEY,
-      run: issued.data.run,
-      status: 0,
+      report_run_id: freshId,
     });
 
-    expect(reissued).toEqual(issued);
+    expect(freshId).not.toBe('R-1');
+    expect(reissued.data.run).toMatchObject({ stage: 'spec', boot_id: 'boot-new' });
     expect(advanced).toMatchObject({ ok: true, data: { state: { stage: 'spec' } } });
     expect(await loadRecord(home, 'repo-a', FAKE_TICKET_KEY)).toMatchObject({
       ok: true,
@@ -132,11 +159,13 @@ describe('state tools', () => {
     const home = await createHome();
     const tools = createStateTools({ home, repoId: 'repo-a', bootId: 'boot-a' });
     await tools.state_get({ key: FAKE_TICKET_KEY });
-    await tools.state_advance({ key: FAKE_TICKET_KEY, run_id: 'R-forbidden', status: 0 });
+    await tools.state_advance({ key: FAKE_TICKET_KEY, report_run_id: 'R-forbidden' });
+    await tools.state_advance({ key: FAKE_TICKET_KEY, run_id: 'R-forbidden' });
     const log = await readFile(join(home, 'repo-a', FAKE_TICKET_KEY, 'tool-calls.yml'), 'utf8');
 
     expect(log.match(/tool: state_get/g)).toHaveLength(1);
-    expect(log.match(/tool: state_advance/g)).toHaveLength(1);
+    expect(log.match(/tool: state_advance/g)).toHaveLength(2);
+    expect(log).toContain('E_STALE_RUN');
     expect(log).toContain('E_NOT_AUTHORIZED');
   });
 
@@ -148,11 +177,7 @@ describe('state tools', () => {
 
     const tools = createStateTools({ home, repoId: 'repo-a', bootId: 'boot-a' });
     const get = await tools.state_get({ key: FAKE_TICKET_KEY });
-    const advance = await tools.state_advance({
-      key: FAKE_TICKET_KEY,
-      run: { id: 'R-1', stage: 'spec', persona: 'spec-writer' },
-      status: 0,
-    });
+    const advance = await tools.state_advance({ key: FAKE_TICKET_KEY, report_run_id: 'R-1' });
 
     expect(get).toMatchObject({ ok: false, error: { code: 'E_RECORD_CORRUPT' } });
     expect(advance).toMatchObject({ ok: false, error: { code: 'E_RECORD_CORRUPT' } });
@@ -216,7 +241,8 @@ describe('state tools', () => {
     const tools = createStateTools({ home, repoId: 'repo-a', bootId: 'boot-a' });
     const directive = await tools.state_get({ key: FAKE_TICKET_KEY });
     if (!directive.ok || directive.data.type !== 'run_persona') throw new Error('Expected a Run');
-    await tools.state_advance({ key: FAKE_TICKET_KEY, run: directive.data.run, status: 0 });
+    await storeReport(home, 'repo-a', directive.data.run.id);
+    await tools.state_advance({ key: FAKE_TICKET_KEY, report_run_id: directive.data.run.id });
 
     const memlog = await readFile(join(home, 'repo-a', FAKE_TICKET_KEY, 'memlog.md'), 'utf8');
     const stored = await loadRecord(home, 'repo-a', FAKE_TICKET_KEY);
@@ -231,7 +257,8 @@ describe('state tools', () => {
     const tools = createStateTools({ home, repoId: 'repo-a', bootId: 'boot-a' });
     const directive = await tools.state_get({ key: FAKE_TICKET_KEY });
     if (!directive.ok || directive.data.type !== 'run_persona') throw new Error('Expected a Run');
-    const input = { key: FAKE_TICKET_KEY, run: directive.data.run, status: 0 as const };
+    await storeReport(home, 'repo-a', directive.data.run.id);
+    const input = { key: FAKE_TICKET_KEY, report_run_id: directive.data.run.id };
 
     const first = await tools.state_advance(input);
     const replay = await tools.state_advance(input);
@@ -297,7 +324,9 @@ describe('freeze checks in the state tools', () => {
         state: {
           stage,
           waits: [],
-          ...(options.run ? { run: { id: 'R-1', stage, persona: 'spec-writer' } } : {}),
+          runs: options.run
+            ? { 'R-1': { id: 'R-1', stage, persona: 'intake', boot_id: 'boot-a' } }
+            : {},
         },
         approved_versions: { [artifact]: written.hash },
         config_digest: await calculateConfigDigest(root),
@@ -314,14 +343,14 @@ describe('freeze checks in the state tools', () => {
   }
 
   it('advances an unchanged approved artifact as before', async () => {
-    const { tools } = await frozenTools({ stage: 'start' });
+    const { home, tools } = await frozenTools({ stage: 'start' });
     const directive = await tools.state_get({ key: FAKE_TICKET_KEY });
     if (!directive.ok || directive.data.type !== 'run_persona') throw new Error('Expected a Run');
+    await storeReport(home, REPO, directive.data.run.id);
 
     const advanced = await tools.state_advance({
       key: FAKE_TICKET_KEY,
-      run: directive.data.run,
-      status: 0,
+      report_run_id: directive.data.run.id,
     });
 
     expect(advanced).toMatchObject({ ok: true, data: { state: { stage: 'spec' } } });
@@ -375,12 +404,9 @@ describe('freeze checks in the state tools', () => {
   it('state_advance applies no Run report over an edited approved Spec and raises artifact_changed', async () => {
     const { root, home, tools } = await frozenTools({ run: true });
     await writeDocument(root, FAKE_TICKET_KEY, 'requirements.md', '# Edited Spec\n');
+    await storeReport(home, REPO, 'R-1');
 
-    const result = await tools.state_advance({
-      key: FAKE_TICKET_KEY,
-      run: { id: 'R-1', stage: 'spec', persona: 'spec-writer' },
-      status: 0,
-    });
+    const result = await tools.state_advance({ key: FAKE_TICKET_KEY, report_run_id: 'R-1' });
     const record = await loadRecord(home, REPO, FAKE_TICKET_KEY);
 
     expect(result).toMatchObject({ ok: false, error: { code: 'E_INVALID_TRANSITION' } });
@@ -416,7 +442,7 @@ describe('freeze checks in the state tools', () => {
       FAKE_TICKET_KEY,
       makeRecord({
         boot_id: 'boot-a',
-        state: { stage: 'spec', waits: [] },
+        state: { stage: 'spec', waits: [], runs: {} },
         config_digest: await calculateConfigDigest(root),
       }),
     );

@@ -15,7 +15,6 @@ import {
   type DocumentProblem,
 } from '../engine/docs.js';
 import { updateCounters } from '../engine/counters.js';
-import { DEFAULT_GRAPH } from '../engine/stage-graph.js';
 import {
   CorrectCourseSchema,
   PatchPlanSchema,
@@ -28,7 +27,16 @@ import {
 } from '../engine/schemas.js';
 import { nodeFileLayer, type FileLayer } from '../store/file-layer.js';
 import { readDocument, writeDocument } from '../workspace/documents.js';
-import { createToolSupport, errorResult, failureEnvelope, ToolFailure } from './tool-support.js';
+import { ok } from './envelope.js';
+import {
+  ToolFailure,
+  createToolSupport,
+  errorResult,
+  failureEnvelope,
+  runCall,
+  type RunAuthority,
+  type RunGuard,
+} from './tool-support.js';
 
 const DocInputSchema = z
   .object({
@@ -38,6 +46,7 @@ const DocInputSchema = z
     value: z.unknown(),
   })
   .strict();
+type DocKind = z.infer<typeof DocInputSchema>['kind'];
 
 export interface DocToolsOptions {
   home: string;
@@ -58,18 +67,6 @@ export interface DocumentSection {
   status: Plan['goals'][number]['status'];
 }
 
-function toolKey(input: unknown): string {
-  if (
-    typeof input === 'object' &&
-    input !== null &&
-    'key' in input &&
-    typeof input.key === 'string' &&
-    input.key.trim()
-  )
-    return input.key;
-  return 'FAKE-1';
-}
-
 function invalidDocument(problems: DocumentProblem[]): ToolEnvelope<never> {
   return {
     ok: false,
@@ -77,34 +74,13 @@ function invalidDocument(problems: DocumentProblem[]): ToolEnvelope<never> {
   };
 }
 
-function runAuthorization(
-  record: ServerRecord,
-  runId: string,
-  bootId: string,
-  kind: z.infer<typeof DocInputSchema>['kind'],
-): ToolFailure | undefined {
-  if (record.boot_id !== bootId)
-    return new ToolFailure('E_STALE_RUN', 'The active Run belongs to another server boot.');
-  const run = record.state.run;
-  if (!run)
-    return new ToolFailure('E_NOT_AUTHORIZED', 'An active Run is required to scaffold a document.');
-  if (run.id !== runId)
-    return new ToolFailure('E_STALE_RUN', 'The Run is not active for this Ticket.');
-  if (run.stage !== record.state.stage)
-    return new ToolFailure('E_STALE_RUN', 'The Run does not match the current Stage.');
-  const expectedStage = kind === 'spec' ? 'spec' : kind === 'plan' ? 'plan' : 'patch_plan';
-  const stage = DEFAULT_GRAPH.stages[record.state.stage];
-  if (
-    (kind !== 'correct_course' && run.stage !== expectedStage) ||
-    stage?.owner !== 'persona' ||
-    stage.persona !== run.persona ||
-    (kind === 'correct_course' && run.persona !== 'planner')
-  )
-    return new ToolFailure(
-      'E_NOT_AUTHORIZED',
-      `Persona ${run.persona} cannot write a ${kind} document at Stage ${record.state.stage}.`,
-    );
-  return undefined;
+/**
+ * Which document kind a Run may write. Who the Run is and whether it is current is already settled by
+ * the shared Run authorization; this only maps the document kind to the Stage or Persona that owns it.
+ */
+function documentKindAllowed(kind: DocKind, authority: RunAuthority): boolean {
+  if (kind === 'correct_course') return authority.persona.id === 'planner';
+  return authority.stage === kind;
 }
 
 function renderValidatedDocument(
@@ -211,51 +187,49 @@ function isMissingDocument(error: unknown): boolean {
 export function createDocTools(options: DocToolsOptions) {
   const support = createToolSupport(options);
   const fileLayer = options.fileLayer ?? nodeFileLayer;
+  const guard: RunGuard = { root: options.workspaceRoot, bootId: options.bootId };
 
   async function doc_scaffold(
     input: unknown,
   ): Promise<ToolEnvelope<{ path: string; hash: string }>> {
-    const key = toolKey(input);
-    let envelope: ToolEnvelope<{ path: string; hash: string }>;
-    try {
-      const parsed = DocInputSchema.safeParse(input);
-      if (!parsed.success) envelope = errorResult('E_BAD_INPUT', 'Invalid doc_scaffold input.');
-      else {
-        envelope = await support.withTicketRecord(key, async (record) => {
-          const authorization = runAuthorization(
-            record,
-            parsed.data.run_id,
-            options.bootId,
-            parsed.data.kind,
+    return runCall(support, guard, input, {
+      tool: 'doc_scaffold',
+      schema: DocInputSchema,
+      body: async (parsed, authority, record) => {
+        if (!documentKindAllowed(parsed.kind, authority)) {
+          throw new ToolFailure(
+            'E_NOT_AUTHORIZED',
+            `Persona ${authority.persona.id} cannot write a ${parsed.kind} document at Stage ${authority.stage}.`,
           );
-          if (authorization) return errorResult(authorization.code, authorization.message);
-          const problems = await validateInput(
-            parsed.data.kind,
-            parsed.data.value,
-            record,
-            options.workspaceRoot,
-            key,
+        }
+        const problems = await validateInput(
+          parsed.kind,
+          parsed.value,
+          record,
+          options.workspaceRoot,
+          parsed.key,
+          fileLayer,
+        );
+        if (problems.length > 0) return invalidDocument(problems);
+        const rendered = renderValidatedDocument(parsed.kind, parsed.value);
+        const name =
+          parsed.kind === 'spec' || parsed.kind === 'plan'
+            ? rendered.name
+            : numberedName(parsed.kind, record);
+        const written = await writeDocument(
+          options.workspaceRoot,
+          parsed.key,
+          name,
+          rendered.contents,
+          {
             fileLayer,
-          );
-          if (problems.length > 0) return invalidDocument(problems);
-          const rendered = renderValidatedDocument(parsed.data.kind, parsed.data.value);
-          const name =
-            parsed.data.kind === 'spec' || parsed.data.kind === 'plan'
-              ? rendered.name
-              : numberedName(parsed.data.kind, record);
-          const written = await writeDocument(options.workspaceRoot, key, name, rendered.contents, {
-            fileLayer,
-          });
-          const updated = updatedRecord(record, parsed.data.kind, name);
-          if (updated !== record) await support.commitRecord(key, updated);
-          return { ok: true, data: written };
-        });
-      }
-    } catch (error) {
-      envelope = failureEnvelope(error);
-    }
-    await support.logToolCall(key, 'doc_scaffold', envelope);
-    return envelope;
+          },
+        );
+        const updated = updatedRecord(record, parsed.kind, name);
+        if (updated !== record) await support.commitRecord(parsed.key, updated);
+        return ok(written);
+      },
+    });
   }
 
   async function doc_section(

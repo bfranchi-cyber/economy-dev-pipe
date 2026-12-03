@@ -5,6 +5,8 @@ import {
   fail,
   ok,
   type ServerRecord,
+  type Stage,
+  type StatusCode,
   type TicketSnapshot,
   type TicketSummary,
   type ToolEnvelope,
@@ -131,7 +133,27 @@ export function issueSpecRun(home: string, key: string, runId: string): Promise<
       stage: 'spec',
       waits: [],
       previous_stage: undefined,
-      run: { id: runId, stage: 'spec', persona: 'spec' },
+      runs: { [runId]: { id: runId, stage: 'spec', persona: 'intake', boot_id: BOOT_ID } },
+    },
+  }));
+}
+
+/**
+ * Stores the Run Report a Persona's run_report tool would store for `runId`, so state_advance reads it
+ * from the record. Status 0 for a spec Run needs no commit; the report carries no chat-supplied status.
+ */
+export function storeRunReport(
+  home: string,
+  key: string,
+  runId: string,
+  status: StatusCode = 0,
+  stage: Stage = 'spec',
+): Promise<void> {
+  return editRecord(home, key, (record) => ({
+    ...record,
+    run_reports: {
+      ...record.run_reports,
+      [runId]: { run_id: runId, stage, persona: 'intake', status },
     },
   }));
 }

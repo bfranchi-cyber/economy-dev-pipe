@@ -1,6 +1,8 @@
 import { failureSignature } from './signature.js';
 import { updateCounters } from './counters.js';
 import { continueAfterAskHuman, checkpointReason, raiseAskHuman } from './ask-human.js';
+import { runById, withIssuedRuns, withoutStageRuns } from './runs.js';
+import { currentWaveGoals, nextOpenWaveIndex, waveOfGoal } from './waves.js';
 import {
   EffectSchema,
   type Effect,
@@ -9,6 +11,8 @@ import {
   type GateDecision,
   type GateKind,
   type GoalPhase,
+  type GoalStatus,
+  type Run,
   type Stage,
   type State,
 } from './schemas.js';
@@ -17,6 +21,8 @@ import type { GraphEvent, GraphRow, StageGraph, StageRef } from './stage-graph.j
 export interface DecideInputs {
   now: string;
   ids: () => string;
+  /** The server boot that issues any Run this decision creates. */
+  boot_id: string;
 }
 
 export interface Decision {
@@ -25,6 +31,9 @@ export interface Decision {
   row_id?: string;
   error?: { code: ErrorCode; message: string };
 }
+
+type Cursor = NonNullable<State['cursor']>;
+type Goals = Cursor['goals'];
 
 function invalidTransition(state: State, message: string): Decision {
   return { state, effects: [], error: { code: 'E_INVALID_TRANSITION', message } };
@@ -49,52 +58,83 @@ function eventDecision(event: Event): GateDecision | undefined {
   return gateEvent(event)?.gate.decision;
 }
 
-function matchesSource(row: GraphRow, state: State, event: Event, graph: StageGraph): boolean {
+function matchesSource(row: GraphRow, state: State, graph: StageGraph): boolean {
   if (row.from === 'non_terminal_stages')
     return !['done', 'skipped', 'stopped'].includes(state.stage);
   if (row.from === 'no_intent_record') return state.stage === graph.initial;
   return Array.isArray(row.from) ? row.from.includes(state.stage) : row.from === state.stage;
 }
 
-function hasUnfinishedOtherGoal(state: State): boolean {
-  const goals = Object.entries(state.cursor?.goals ?? {});
-  return goals.some(
-    ([goal, status]) => goal !== state.cursor?.goal && status !== 'done' && status !== 'checked',
-  );
+/** Goals other than the one the cursor serves. */
+function otherGoals(cursor: Cursor | undefined): [string, GoalStatus][] {
+  if (!cursor) return [];
+  const members = new Set(currentWaveGoals(cursor));
+  return Object.entries(cursor.goals).filter(([goal]) => members.has(goal) && goal !== cursor.goal);
 }
 
-function allOtherGoalsFinished(state: State): boolean {
-  return Object.entries(state.cursor?.goals ?? {}).every(
-    ([goal, status]) => goal === state.cursor?.goal || status === 'done' || status === 'checked',
-  );
+/** The Wave after the current one, if the schedule has one (waves are 1-based in the cursor). */
+function hasNextWave(state: State): boolean {
+  return state.cursor !== undefined && nextOpenWaveIndex(state.cursor) !== undefined;
+}
+
+/** Red has not yet run for another Goal of the Wave. */
+function hasPendingOtherGoal(state: State): boolean {
+  return otherGoals(state.cursor).some(([, status]) => status === 'pending');
+}
+
+/** Another Goal of the Wave still needs Green and Refactor. */
+function hasOpenOtherGoal(state: State): boolean {
+  return otherGoals(state.cursor).some(([, status]) => status !== 'done');
+}
+
+function hasGoal(goals: Goals, goal: string): boolean {
+  return Object.keys(goals).includes(goal);
+}
+
+/** The first Goal of the cursor's current Wave whose status matches, in schedule order. */
+function firstWaveGoal(
+  cursor: Cursor,
+  goals: Goals,
+  matches: (status: GoalStatus) => boolean,
+): string | undefined {
+  return currentWaveGoals(cursor).find((goal) => {
+    const status = goals[goal];
+    return status !== undefined && matches(status);
+  });
 }
 
 function matchesRunReport(condition: string, state: State, event: Event): boolean {
   if (event.type !== 'run_report') return false;
   if (condition === 'status_0_more_red_goals')
-    return event.status === 0 && hasUnfinishedOtherGoal(state);
+    return event.status === 0 && hasPendingOtherGoal(state);
   if (condition === 'status_0_all_red_goals_finished')
-    return event.status === 0 && allOtherGoalsFinished(state);
+    return event.status === 0 && !hasPendingOtherGoal(state);
   if (condition === 'status_0') return event.status === 0;
-  if (condition === 'status_1_or_missing_next_cheap_model')
-    return event.status === 1 || (event.status === 0 && event.reason === 'missing_report');
+  if (condition === 'status_1_or_missing_next_cheap_model') return event.status === 1;
   return condition === 'status_2' && event.status === 2;
 }
 
+/** Checks read the Goal Phase that just finished, which the cursor keeps through Checks. */
 function matchesCheck(condition: string, state: State, event: Event): boolean {
   if (event.type !== 'check_result') return false;
-  const afterGreen = state.last_report?.row_id === 'G-13';
-  const afterRefactor = state.last_report?.row_id === 'G-16';
+  const phase = state.cursor?.phase;
+  const afterGreen = phase === 'green';
+  const afterRefactor = phase === 'refactor';
   if (condition === 'after_green_pass') return event.result === 'pass' && afterGreen;
   if (condition === 'after_green_fail') return event.result === 'fail' && afterGreen;
   if (condition === 'after_refactor_fail') return event.result === 'fail' && afterRefactor;
   if (condition === 'after_refactor_pass_more_goals')
-    return event.result === 'pass' && afterRefactor && hasUnfinishedOtherGoal(state);
+    return event.result === 'pass' && afterRefactor && hasOpenOtherGoal(state);
+  if (condition === 'after_refactor_pass_next_wave')
+    return (
+      event.result === 'pass' && afterRefactor && !hasOpenOtherGoal(state) && hasNextWave(state)
+    );
   return (
     condition === 'after_refactor_pass_last_goal' &&
     event.result === 'pass' &&
     afterRefactor &&
-    allOtherGoalsFinished(state)
+    !hasOpenOtherGoal(state) &&
+    !hasNextWave(state)
   );
 }
 
@@ -102,6 +142,8 @@ function matchesGateCondition(condition: string, state: State, event: GateEvent)
   const decision = event.gate.decision;
   if (condition.startsWith('approve_'))
     return decision === 'approve' && state.pending_action === condition.slice(8);
+  // Only a triage anomaly's Ask Human can be answered by strengthening the test (G-58).
+  if (condition === 'strengthen_test' && state.ask_reason !== 'triage_anomaly') return false;
   return decision === condition;
 }
 
@@ -121,6 +163,7 @@ function conditionMatches(row: GraphRow, state: State, event: Event): boolean {
       'edit_plan',
       'stop',
       'reopen_gate',
+      'strengthen_test',
     ].includes(condition) ||
     condition.startsWith('approve_')
   ) {
@@ -183,7 +226,7 @@ function rowFor(state: State, event: Event, graph: StageGraph): GraphRow | undef
   const eventName = event.type as GraphEvent;
   const decision = eventDecision(event);
   return graph.rows.find((row) => {
-    if (row.event !== eventName || !matchesSource(row, state, event, graph)) return false;
+    if (row.event !== eventName || !matchesSource(row, state, graph)) return false;
     if (row.decision !== undefined && row.decision !== decision) return false;
     if (row.status !== undefined && (event.type !== 'run_report' || row.status !== event.status))
       return false;
@@ -191,6 +234,18 @@ function rowFor(state: State, event: Event, graph: StageGraph): GraphRow | undef
     if (gate && matchingGate(state, graph) !== gate.gate.kind) return false;
     return conditionMatches(row, state, event);
   });
+}
+
+/** A triage, trace or validation result may name only Goals of the current Wave. */
+function namesUnknownGoal(state: State, event: Event): boolean {
+  const named =
+    event.type === 'triage_result'
+      ? [event.goal]
+      : event.type === 'trace_result' || event.type === 'validate_result'
+        ? event.goals
+        : [];
+  const goals = state.cursor?.goals ?? {};
+  return named.some((goal) => !hasGoal(goals, goal));
 }
 
 function targetStage(target: StageRef, state: State): Stage | undefined {
@@ -202,42 +257,37 @@ function targetStage(target: StageRef, state: State): Stage | undefined {
   return target;
 }
 
-function matchingGate(state: State, graph: StageGraph): GateKind | undefined {
+function gateKindFor(stage: Stage, graph: StageGraph): GateKind | undefined {
   return (Object.entries(graph.gates) as [GateKind, { stage: Stage }][]).find(
-    ([, gate]) => gate.stage === state.stage,
+    ([, gate]) => gate.stage === stage,
   )?.[0];
 }
 
-function makeRun(
-  state: State,
-  stage: Stage,
-  graph: StageGraph,
-  inputs: DecideInputs,
-): Effect | undefined {
+function matchingGate(state: State, graph: StageGraph): GateKind | undefined {
+  return gateKindFor(state.stage, graph);
+}
+
+function runEffect(stage: Stage, graph: StageGraph, inputs: DecideInputs): Effect | undefined {
   const definition = graph.stages[stage];
   if (definition?.owner !== 'persona' || !definition.persona) return undefined;
-  const run = {
+  const run: Run = {
     id: inputs.ids(),
     stage,
     persona: definition.persona,
     started_at: inputs.now,
+    boot_id: inputs.boot_id,
   };
   return EffectSchema.parse({ type: 'run_persona', run });
 }
 
-function effectsFor(
-  target: Stage,
-  graph: StageGraph,
-  state: State,
-  inputs: DecideInputs,
-): Effect[] {
+function effectsFor(target: Stage, graph: StageGraph, inputs: DecideInputs): Effect[] {
   const owner = graph.stages[target]?.owner;
   if (owner === 'persona') {
-    const run = makeRun(state, target, graph, inputs);
+    const run = runEffect(target, graph, inputs);
     return run ? [run] : [];
   }
   if (owner === 'gate') {
-    const kind = matchingGate({ ...state, stage: target }, graph);
+    const kind = gateKindFor(target, graph);
     return kind ? [{ type: 'open_gate', kind }] : [];
   }
   if (graph.stages[target]?.terminal || target === 'stopped' || target === 'skipped') {
@@ -252,7 +302,12 @@ function phaseForStage(stage: Stage, graph: StageGraph): GoalPhase | undefined {
   )?.[0];
 }
 
-function reportFor(event: Event, row: GraphRow): State['last_report'] | undefined {
+/** The stored outcome of a Run report, replayed by `decide` when the same report repeats. */
+function reportFor(
+  event: Event,
+  row: GraphRow,
+  effects: Effect[],
+): State['last_report'] | undefined {
   if (event.type !== 'run_report') return undefined;
   return {
     run_id: event.run_id,
@@ -261,17 +316,41 @@ function reportFor(event: Event, row: GraphRow): State['last_report'] | undefine
     ...(event.reason === undefined ? {} : { reason: event.reason }),
     ...(event.failure === undefined ? {} : { failure: event.failure }),
     row_id: row.id,
-    effects: [],
+    effects,
   };
 }
 
-function nextGoalFor(row: GraphRow, state: State): string | undefined {
-  const cursor = state.cursor;
-  if (!cursor) return undefined;
-  if (row.id !== 'G-8' && row.id !== 'G-17') return cursor.goal;
-  return Object.entries(cursor.goals).find(
-    ([goal, status]) => goal !== cursor.goal && status !== 'done' && status !== 'checked',
-  )?.[0];
+/** The Goals a Trace or validation result names as returned to Green. */
+function returnedGoals(event: Event): string[] {
+  return event.type === 'trace_result' || event.type === 'validate_result' ? event.goals : [];
+}
+
+/** The Goal a row routes to: the next pending Red, the next Green, or the named Goal. */
+function goalFor(row: GraphRow, event: Event, cursor: Cursor, goals: Goals): string {
+  if (row.id === 'G-8')
+    return firstWaveGoal(cursor, goals, (status) => status === 'pending') ?? cursor.goal;
+  if (row.id === 'G-10' || row.id === 'G-11')
+    return event.type === 'triage_result' ? event.goal : cursor.goal;
+  if (row.id === 'G-17')
+    return firstWaveGoal(cursor, goals, (status) => status !== 'done') ?? cursor.goal;
+  if (row.id === 'G-29' || row.id === 'G-31')
+    return returnedGoals(event).find((goal) => hasGoal(goals, goal)) ?? cursor.goal;
+  return cursor.goal;
+}
+
+/** The row that starts the next Wave's first Red (FR14). */
+const NEXT_WAVE_ROW = 'G-57';
+
+/** The next Wave's Goals become the cursor's membership; its first Goal starts Red, in progress. */
+function enterNextWave(state: State, cursor: Cursor): State {
+  const index = nextOpenWaveIndex(cursor);
+  if (index === undefined) return state;
+  const members = cursor.waves?.[index] ?? [];
+  const first = members.find((goal) => cursor.goals[goal] !== 'done');
+  if (first === undefined) return state;
+  // The finished Wave-last Goal is done before the next Wave starts (G-17/G-18 do the same in one Wave).
+  const goals: Goals = { ...cursor.goals, [cursor.goal]: 'done', [first]: 'in_progress' };
+  return { ...state, cursor: { ...cursor, wave: index + 1, goal: first, phase: 'red', goals } };
 }
 
 function updateCursor(
@@ -282,15 +361,21 @@ function updateCursor(
   graph: StageGraph,
 ): State {
   const cursor = state.cursor;
-  const phase = phaseForStage(target, graph);
-  if (!cursor || !phase) return state;
-  const goal = nextGoalFor(row, state) ?? cursor.goal;
-  const goals = { ...cursor.goals };
+  if (!cursor) return state;
+  if (row.id === NEXT_WAVE_ROW) return enterNextWave(state, cursor);
+  const goals: Goals = { ...cursor.goals };
+  if (row.id === 'G-17' || row.id === 'G-18') goals[cursor.goal] = 'done';
   if (cursor.phase === 'red' && event.type === 'run_report' && event.status === 0)
     goals[cursor.goal] = 'checked';
-  if ((phase === 'green' && ['G-10', 'G-29', 'G-31'].includes(row.id)) || phase === 'red')
-    goals[goal] = 'in_progress';
-  return { ...state, cursor: { ...cursor, goal, phase, goals } };
+  for (const goal of returnedGoals(event)) if (hasGoal(goals, goal)) goals[goal] = 'checked';
+
+  const phase = phaseForStage(target, graph);
+  if (!phase) return { ...state, cursor: { ...cursor, goals } };
+  const goal = goalFor(row, event, cursor, goals);
+  if (phase !== 'triage') goals[goal] = 'in_progress';
+  // A returned Goal of an earlier Wave moves the cursor back to that Wave; later Waves keep their statuses.
+  const wave = waveOfGoal(cursor, goal) ?? cursor.wave;
+  return { ...state, cursor: { ...cursor, wave, goal, phase, goals } };
 }
 
 function requestedAction(event: Event): 'stop' | 'skip' | 'restart' | undefined {
@@ -308,7 +393,10 @@ function withPendingAction(state: State, target: Stage, event: Event, requestedF
 }
 
 function updateGateCounter(state: State, event: GateEvent): State {
-  const edited = ['edit', 'edit_walkthrough', 'edit_rework'].includes(event.gate.decision);
+  // A strengthen_test asks for a revision of the test, so it counts as an edit; it is never an approval (which resets).
+  const edited = ['edit', 'edit_walkthrough', 'edit_rework', 'strengthen_test'].includes(
+    event.gate.decision,
+  );
   return updateCounters(
     state,
     edited
@@ -317,47 +405,63 @@ function updateGateCounter(state: State, event: GateEvent): State {
   );
 }
 
-function updateRunCounter(state: State, event: Event): State {
-  if (event.type !== 'run_report' || !state.cursor) return state;
-  if (event.status === 1) {
-    const signature = failureSignature({
+/**
+ * The Failure Signature of an event the loop checkpoint counts: a failed Run Report, or a
+ * wrong-reason triage. Both hash the same structured failure: name, file and first message.
+ */
+function countedSignature(event: Event): string | undefined {
+  if (event.type === 'run_report' && event.status === 1) {
+    return failureSignature({
       id: event.failure?.id,
       file_path: event.failure?.file_path,
       message: event.failure?.message,
       run_report: event.failure ?? event.reason,
     });
-    const counted = updateCounters(state, {
-      type: 'failure_observed',
-      goal: state.cursor.goal,
-      phase: state.cursor.phase,
-      signature,
-      previous_signature: state.last_failure_signature,
-    });
-    return { ...counted, last_failure_signature: signature };
   }
-  if (event.status === 0)
-    return updateCounters(state, {
-      type: 'phase_completed',
-      goal: state.cursor.goal,
-      phase: state.cursor.phase,
+  if (event.type === 'triage_result' && event.result === 'wrong_reason' && event.failure) {
+    return failureSignature({
+      id: event.failure.id,
+      file_path: event.failure.file_path,
+      message: event.failure.message,
+      run_report: event.failure,
     });
-  return state;
+  }
+  return undefined;
+}
+
+/** Counts a failure against the Goal Phase the cursor now serves, which is the phase that retries. */
+function updateFailureCounter(state: State, event: Event): State {
+  const signature = countedSignature(event);
+  if (signature === undefined || !state.cursor) return state;
+  const counted = updateCounters(state, {
+    type: 'failure_observed',
+    goal: state.cursor.goal,
+    phase: state.cursor.phase,
+    signature,
+    previous_signature: state.last_failure_signature,
+  });
+  return { ...counted, last_failure_signature: signature };
+}
+
+function updatePhaseCounter(state: State, event: Event): State {
+  if (event.type !== 'run_report' || event.status !== 0 || !state.cursor) return state;
+  return updateCounters(state, {
+    type: 'phase_completed',
+    goal: state.cursor.goal,
+    phase: state.cursor.phase,
+  });
 }
 
 function updateReturnedGoals(state: State, row: GraphRow, event: Event): State {
-  if (
-    (row.condition !== 'gap' && row.condition !== 'partial_or_missing') ||
-    (event.type !== 'trace_result' && event.type !== 'validate_result')
-  )
-    return state;
-  return event.goals.reduce(
+  if (row.condition !== 'gap' && row.condition !== 'partial_or_missing') return state;
+  return returnedGoals(event).reduce(
     (next, goal) => updateCounters(next, { type: 'goal_sent_back', goal }),
     state,
   );
 }
 
 /** The optional State fields a Stage transition or Gate decision may clear. */
-type ClearableStateField = 'previous_stage' | 'pending_action' | 'reopen_stage';
+type ClearableStateField = 'previous_stage' | 'pending_action' | 'reopen_stage' | 'ask_reason';
 
 /** Returns a copy of the State with the named optional fields removed, not set to undefined. */
 export function withoutStateFields(state: State, ...keys: ClearableStateField[]): State {
@@ -376,8 +480,8 @@ function stateForTarget(
   let next: State = {
     ...state,
     stage: target,
-    run: undefined,
-    last_report: reportFor(event, row) ?? state.last_report,
+    runs: withoutStageRuns(state.runs, state.stage),
+    last_report: reportFor(event, row, []) ?? state.last_report,
   };
   next = updateCursor(next, target, row, event, graph);
   next = withPendingAction(next, target, event, state.stage);
@@ -396,7 +500,7 @@ function stateForTarget(
       : [...next.waits, 'ask_human'];
     return updateCounters({ ...next, waits }, { type: 'ask_human_gate_opened' });
   }
-  next = updateRunCounter(next, event);
+  next = updatePhaseCounter(updateFailureCounter(next, event), event);
   return updateReturnedGoals(next, row, event);
 }
 
@@ -407,6 +511,15 @@ function completedDecision(
   graph: StageGraph,
   inputs: DecideInputs,
 ): Decision {
+  // An anomaly the triage leaves for the human (G-12) asks with its reason, so its Gate can name it (FR18).
+  if (row.id === 'G-12' && event.type === 'triage_result') {
+    const raised = raiseAskHuman(state, 'triage_anomaly', graph);
+    const cursor = raised.state.cursor;
+    const next = cursor
+      ? { ...raised.state, cursor: { ...cursor, goal: event.goal } }
+      : raised.state;
+    return { state: next, effects: raised.effects, row_id: row.id };
+  }
   const target = targetStage(row.to, state);
   if (!target)
     return invalidTransition(state, `Graph row ${row.id} requires missing transition context.`);
@@ -415,28 +528,12 @@ function completedDecision(
   const resumesGoalPhase = Object.values(graph.goal_phases).includes(target);
   if (checkpoint && resumesGoalPhase && target !== 'ask_human') {
     const asked = raiseAskHuman(next, checkpoint, graph);
-    next = asked.state;
-    return { state: next, effects: asked.effects, row_id: row.id };
+    return { state: asked.state, effects: asked.effects, row_id: row.id };
   }
-  const gate = gateEvent(event);
-  if (gate && gate.gate.kind === 'ask_human' && gate.gate.decision === 'continue') {
-    next = continueAfterAskHuman(state, graph);
-  }
-  const effects = effectsFor(target, graph, next, inputs);
-  if (row.event === 'run_report' && event.type === 'run_report') {
-    next = {
-      ...next,
-      last_report: {
-        run_id: event.run_id,
-        status: event.status,
-        ...(event.summary === undefined ? {} : { summary: event.summary }),
-        ...(event.reason === undefined ? {} : { reason: event.reason }),
-        ...(event.failure === undefined ? {} : { failure: event.failure }),
-        row_id: row.id,
-        effects,
-      },
-    };
-  }
+  const effects = effectsFor(target, graph, inputs);
+  next = { ...next, runs: withIssuedRuns(next.runs, effects) };
+  const report = reportFor(event, row, effects);
+  if (report) next = { ...next, last_report: report };
   return { state: next, effects, row_id: row.id };
 }
 
@@ -473,23 +570,31 @@ export function decide(
   ) {
     return invalidTransition(state, 'Re-opening a Gate requires an artifact_changed Ask Human.');
   }
+  if (namesUnknownGoal(state, event)) {
+    return invalidTransition(state, 'The event names a Goal outside the current Wave.');
+  }
+  if (event.type === 'triage_result' && event.result === 'wrong_reason' && !event.failure) {
+    return invalidTransition(
+      state,
+      'A wrong-reason triage result must carry its Failure so it can be counted.',
+    );
+  }
   const row = rowFor(state, event, graph);
   if (!row) return invalidTransition(state, 'No Stage Graph row matches the current event.');
 
-  if (
-    event.type === 'run_report' &&
-    (!state.run || state.run.id !== event.run_id || state.run.stage !== state.stage)
-  ) {
-    return invalidTransition(state, 'The report does not match the active Run.');
-  }
-  if (row.condition === 'approve_restart' && event.type === 'gate_decision') {
-    const startRow = graph.rows.find((candidate) => candidate.id === 'G-1');
-    if (!startRow) return invalidTransition(state, 'The Stage Graph is missing the initial row.');
+  if (event.type === 'run_report') {
+    const run = runById(state.runs, event.run_id);
+    if (!run || run.stage !== state.stage)
+      return invalidTransition(state, 'The report does not match the active Run.');
   }
   if (gate && gate.gate.kind === 'ask_human' && gate.gate.decision === 'continue') {
     const nextState = continueAfterAskHuman(state, graph);
-    const effect = effectsFor(nextState.stage, graph, nextState, inputs);
-    return { state: nextState, effects: effect, row_id: row.id };
+    const effects = effectsFor(nextState.stage, graph, inputs);
+    return {
+      state: { ...nextState, runs: withIssuedRuns(nextState.runs, effects) },
+      effects,
+      row_id: row.id,
+    };
   }
   return completedDecision(state, row, event, graph, inputs);
 }

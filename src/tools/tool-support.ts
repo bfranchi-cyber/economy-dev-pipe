@@ -3,9 +3,12 @@ import {
   StateSchema,
   TicketKeySchema,
   type ErrorCode,
+  type RunReport,
   type ServerRecord,
+  type Stage,
   type ToolEnvelope,
 } from '../engine/schemas.js';
+import { DEFAULT_GRAPH } from '../engine/stage-graph.js';
 import type { GitResult } from '../git/git.js';
 import { appendToolCall, reconcileMemlog } from '../store/append-log.js';
 import { withTicketMutex } from '../store/mutex.js';
@@ -14,6 +17,13 @@ import type { FileLayer } from '../store/file-layer.js';
 import { getRepoPaths } from '../workspace/paths.js';
 import { calculateConfigDigest } from '../workspace/config-digest.js';
 import { loadConfig, type AgentflowConfig } from '../workspace/config.js';
+import {
+  authorizeToolCall,
+  loadPersonas,
+  type LogicalTool,
+  type Persona,
+  type PersonaConfig,
+} from '../workspace/personas.js';
 import { fail } from './envelope.js';
 
 /** The record's `snapshots` keys: the baseline, the last end, the acknowledged tree, and each Run's. */
@@ -28,6 +38,14 @@ export function startSnapshotKey(runId: string): string {
 
 export function endSnapshotKey(runId: string): string {
   return `${runId}:end`;
+}
+
+/**
+ * The commit fact of a Run, kept as a Snapshot-shaped entry: `head` is the commit sha and `id` is the
+ * commit's tree. commit_prepare writes it, so a Run Report takes its commit only from the server.
+ */
+export function commitSnapshotKey(runId: string): string {
+  return `${runId}:commit`;
 }
 
 export class ToolFailure extends Error {
@@ -107,21 +125,184 @@ export function conductorCall<Parsed, T>(
   return guardedCall(name, input, schema, !hasRunId(input), `${name} is Conductor-only.`, body);
 }
 
-/** Runs one Persona tool: a call without a Run id is refused, because only an active Run may call it. */
-export function personaCall<Parsed, T>(
-  name: string,
+/** The fields every Persona tool call names: the Ticket, and the Run that acts. */
+export interface RunCallInput {
+  readonly key: string;
+  readonly run_id: string;
+}
+
+/** Who a Persona tool call acts as. It is resolved from the record and personas.yml, never from the call. */
+export interface RunAuthority {
+  readonly runId: string;
+  /** The Stage the Run was issued for, or reported at once it has ended. */
+  readonly stage: Stage;
+  readonly persona: Persona;
+  readonly config: PersonaConfig;
+  /** The Run Report stored for this Run, once it has reported. */
+  readonly report: RunReport | undefined;
+}
+
+/** The workspace and server boot a Persona tool authorizes against. */
+export interface RunGuard {
+  readonly root: string;
+  readonly bootId: string;
+}
+
+export interface RunToolSpec<Parsed extends RunCallInput, T> {
+  readonly tool: LogicalTool;
+  readonly schema: z.ZodType<Parsed>;
+  /** A replayable tool also accepts a Run that has ended, so an identical report can be replayed. */
+  readonly replayable?: boolean;
+  readonly body: (
+    parsed: Parsed,
+    authority: RunAuthority,
+    record: ServerRecord,
+  ) => Promise<ToolEnvelope<T>>;
+}
+
+/**
+ * The one authorization path for Persona tools. A call is refused before its body runs when it names
+ * no Run, an unknown, stale or ended Run, or a tool outside the Run Persona's loaded allowlist. Every
+ * outcome is logged on the Ticket it names, when that Ticket has a record.
+ */
+export async function runCall<Parsed extends RunCallInput, T>(
+  support: ToolSupport,
+  guard: RunGuard,
   input: unknown,
-  schema: z.ZodType<Parsed>,
-  body: (parsed: Parsed) => Promise<ToolEnvelope<T>>,
+  spec: RunToolSpec<Parsed, T>,
 ): Promise<ToolEnvelope<T>> {
-  return guardedCall(
-    name,
-    input,
-    schema,
-    hasRunId(input),
-    `${name} is Persona-only and needs the Run id.`,
-    body,
-  );
+  const envelope = await runCallEnvelope(support, guard, input, spec);
+  await support.logRecordedCall(inputKey(input), spec.tool, envelope);
+  return envelope;
+}
+
+async function runCallEnvelope<Parsed extends RunCallInput, T>(
+  support: ToolSupport,
+  guard: RunGuard,
+  input: unknown,
+  spec: RunToolSpec<Parsed, T>,
+): Promise<ToolEnvelope<T>> {
+  if (!hasRunId(input)) {
+    return errorResult('E_NOT_AUTHORIZED', `${spec.tool} is Persona-only and needs the Run id.`);
+  }
+  const parsed = spec.schema.safeParse(input);
+  if (!parsed.success) return errorResult('E_BAD_INPUT', `Invalid ${spec.tool} input.`);
+  try {
+    const config = unwrapEnvelope(await loadPersonas(guard.root));
+    return await support.withExistingRecord(parsed.data.key, (record) => {
+      const authority = resolveRunAuthority(record, {
+        runId: parsed.data.run_id,
+        tool: spec.tool,
+        replayable: spec.replayable === true,
+        bootId: guard.bootId,
+        config,
+      });
+      return spec.body(parsed.data, authority, record);
+    });
+  } catch (error) {
+    return failureEnvelope(error);
+  }
+}
+
+export interface RunRequest {
+  readonly runId: string;
+  readonly tool: LogicalTool;
+  readonly replayable: boolean;
+  readonly bootId: string;
+  readonly config: PersonaConfig;
+}
+
+function ownValue<T>(map: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+/**
+ * Resolves the Run a call names against the record, then checks the Run's boot, Stage and Persona
+ * allowlist. Throws a ToolFailure for every refusal; a successful resolution is the only path to a body.
+ */
+export function resolveRunAuthority(record: ServerRecord, request: RunRequest): RunAuthority {
+  if (record.boot_id !== request.bootId) {
+    throw new ToolFailure('E_STALE_RUN', 'The Ticket record belongs to another server boot.');
+  }
+  const active = ownValue(record.state.runs, request.runId);
+  const report = ownValue(record.run_reports, request.runId);
+  if (active !== undefined) {
+    if (active.boot_id !== request.bootId) {
+      throw new ToolFailure(
+        'E_STALE_RUN',
+        `Run ${request.runId} was issued by another server boot.`,
+      );
+    }
+    if (active.stage !== record.state.stage) {
+      throw new ToolFailure(
+        'E_STALE_RUN',
+        `Run ${request.runId} does not match the current Stage.`,
+      );
+    }
+    const stageOwner = DEFAULT_GRAPH.stages[active.stage]?.persona;
+    if (stageOwner !== undefined && stageOwner !== active.persona) {
+      throw new ToolFailure(
+        'E_NOT_AUTHORIZED',
+        `Persona ${active.persona} does not own Stage ${active.stage}.`,
+      );
+    }
+    return authorize(
+      { runId: request.runId, stage: active.stage, persona: active.persona, report },
+      request,
+    );
+  }
+  if (report !== undefined) {
+    if (!request.replayable) {
+      throw new ToolFailure(
+        'E_STALE_RUN',
+        `Run ${request.runId} has ended; only an identical replay of its report is accepted.`,
+      );
+    }
+    return authorize(
+      { runId: request.runId, stage: report.stage, persona: report.persona, report },
+      request,
+    );
+  }
+  if (Object.keys(record.state.runs).length === 0) {
+    throw new ToolFailure('E_NOT_AUTHORIZED', 'An active Run is required; this Ticket has none.');
+  }
+  throw new ToolFailure('E_STALE_RUN', `Run ${request.runId} is not active for this Ticket.`);
+}
+
+/** The one allowlist check every Persona tool passes through, for active and replayed Runs alike. */
+function authorize(
+  identity: Pick<RunAuthority, 'runId' | 'stage' | 'report'> & { persona: string },
+  request: RunRequest,
+): RunAuthority {
+  const persona = request.config.personas.get(identity.persona);
+  if (persona === undefined) {
+    throw new ToolFailure(
+      'E_NOT_AUTHORIZED',
+      `Persona ${identity.persona} is not in personas.yml.`,
+    );
+  }
+  const allowed = authorizeToolCall(request.config, { persona: identity.persona }, request.tool);
+  if (!allowed.ok) throw new ToolFailure(allowed.error.code, allowed.error.message);
+  return {
+    runId: identity.runId,
+    stage: identity.stage,
+    persona,
+    config: request.config,
+    report: identity.report,
+  };
+}
+
+/** The data of a successful envelope; a failed one throws as a ToolFailure with its code. */
+export function unwrapEnvelope<T>(envelope: ToolEnvelope<T>): T {
+  if (!envelope.ok) throw new ToolFailure(envelope.error.code, envelope.error.message);
+  return envelope.data;
+}
+
+/** A Goal a Persona call names must be the Ticket's current Goal: the caller never chooses it. */
+export function requireCurrentGoal(record: ServerRecord, goalId: string): void {
+  if (record.state.cursor?.goal !== goalId) {
+    throw new ToolFailure('E_STALE_RUN', `Goal ${goalId} is not the current Goal of this Ticket.`);
+  }
 }
 
 export interface ToolSupportOptions {
@@ -149,6 +330,7 @@ export function initialRecord(bootId: string): ServerRecord {
     pending_gates: [],
     run_reports: {},
     snapshots: {},
+    overrides: {},
   };
 }
 

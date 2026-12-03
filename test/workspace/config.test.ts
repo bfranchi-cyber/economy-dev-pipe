@@ -32,6 +32,10 @@ describe('loadConfig', () => {
       data: {
         jira: { jql: 'assignee = currentUser() AND status = "In Execution"' },
         git: { base: 'main', protected: ['main', 'master', 'develop'] },
+        checkpoint: { n: 3 },
+        failures: { max: 20 },
+        tiers: {},
+        persona_tiers: {},
       },
     });
   });
@@ -47,7 +51,207 @@ describe('loadConfig', () => {
       data: {
         jira: { jql: 'assignee = currentUser() AND status = "In Execution"' },
         git: { base: 'develop', protected: ['main'] },
+        checkpoint: { n: 3 },
+        failures: { max: 20 },
+        tiers: {},
+        persona_tiers: {},
       },
+    });
+  });
+
+  it('loads the Loop Checkpoint and failure limits, with the local layer winning', async () => {
+    const root = await createRoot({
+      'config.yml': 'checkpoint:\n  n: 5\nfailures:\n  max: 12\n',
+      'config.local.yml': 'checkpoint:\n  n: 2\n',
+    });
+
+    expect(await loadConfig(root)).toMatchObject({
+      ok: true,
+      data: { checkpoint: { n: 2 }, failures: { max: 12 } },
+    });
+  });
+
+  it('loads the configured test runner and check commands as validated argv', async () => {
+    const root = await createRoot({
+      'config.yml': [
+        'runner:',
+        '  kind: vitest',
+        '  version: 5.1.0',
+        '  argv: [npx, vitest, run]',
+        '  timeout_seconds: 600',
+        'checks:',
+        '  - { id: lint, kind: lint, argv: [npm, run, lint] }',
+        '  - { id: types, kind: typecheck, argv: [npm, run, typecheck] }',
+        '',
+      ].join('\n'),
+    });
+
+    expect(await loadConfig(root)).toMatchObject({
+      ok: true,
+      data: {
+        runner: {
+          kind: 'vitest',
+          version: '5.1.0',
+          argv: ['npx', 'vitest', 'run'],
+          timeout_seconds: 600,
+        },
+        checks: [
+          { id: 'lint', kind: 'lint', argv: ['npm', 'run', 'lint'] },
+          { id: 'types', kind: 'typecheck', argv: ['npm', 'run', 'typecheck'] },
+        ],
+      },
+    });
+  });
+
+  it('refuses argv that names a watch, reporter or output flag, or an executable other than npm or npx', async () => {
+    const watchFlag = await createRoot({
+      'config.yml':
+        'runner:\n  kind: vitest\n  version: 5.1.0\n  argv: [npx, vitest, run, --watch]\n  timeout_seconds: 600\n',
+    });
+    const shellExecutable = await createRoot({
+      'config.yml': 'checks:\n  - { id: lint, kind: lint, argv: [sh, -c, lint] }\n',
+    });
+
+    expect(await loadConfig(watchFlag)).toMatchObject({
+      ok: false,
+      error: {
+        code: 'E_CONFIG_INVALID',
+        message: expect.stringContaining('runner.argv') as string,
+      },
+    });
+    expect(await loadConfig(shellExecutable)).toMatchObject({
+      ok: false,
+      error: { code: 'E_CONFIG_INVALID', message: expect.stringContaining('checks') as string },
+    });
+  });
+
+  it('refuses a runner kind that has no parser yet, and a non-positive limit', async () => {
+    const jest = await createRoot({
+      'config.yml':
+        'runner:\n  kind: jest\n  version: 29.0.0\n  argv: [npx, jest]\n  timeout_seconds: 600\n',
+    });
+    const zeroCheckpoint = await createRoot({ 'config.yml': 'checkpoint:\n  n: 0\n' });
+
+    expect(await loadConfig(jest)).toMatchObject({
+      ok: false,
+      error: { code: 'E_CONFIG_INVALID' },
+    });
+    expect(await loadConfig(zeroCheckpoint)).toMatchObject({
+      ok: false,
+      error: {
+        code: 'E_CONFIG_INVALID',
+        message: expect.stringContaining('checkpoint.n') as string,
+      },
+    });
+  });
+
+  it('accepts direct executables such as node, git and eslint, including an absolute Node entrypoint', async () => {
+    const root = await createRoot({
+      'config.yml': [
+        'runner:',
+        '  kind: vitest',
+        '  version: 5.1.0',
+        '  argv: [node, /opt/app/node_modules/vitest/vitest.mjs, run]',
+        '  timeout_seconds: 600',
+        'checks:',
+        '  - { id: lint, kind: lint, argv: [eslint, .] }',
+        '  - { id: status, kind: test, argv: [git, status] }',
+        '',
+      ].join('\n'),
+    });
+
+    expect(await loadConfig(root)).toMatchObject({
+      ok: true,
+      data: {
+        runner: { argv: ['node', '/opt/app/node_modules/vitest/vitest.mjs', 'run'] },
+        checks: [
+          { id: 'lint', argv: ['eslint', '.'] },
+          { id: 'status', argv: ['git', 'status'] },
+        ],
+      },
+    });
+  });
+
+  it('refuses every shell executable, by name or absolute path, as a check command', async () => {
+    const shells = [
+      ['sh', '-c', 'echo hi'],
+      ['bash', '-lc', 'echo hi'],
+      ['/bin/sh', '-c', 'echo hi'],
+      ['cmd', '/c', 'dir'],
+      ['C:\\Windows\\System32\\cmd.exe', '/c', 'dir'],
+      ['powershell', '-Command', 'dir'],
+      ['pwsh', '-c', 'dir'],
+    ];
+
+    for (const argv of shells) {
+      const root = await createRoot({
+        'config.yml': `checks:\n  - { id: lint, kind: lint, argv: ${JSON.stringify(argv)} }\n`,
+      });
+      expect(await loadConfig(root), argv.join(' ')).toMatchObject({
+        ok: false,
+        error: { code: 'E_CONFIG_INVALID', message: expect.stringContaining('checks') as string },
+      });
+    }
+  });
+
+  it('refuses NUL bytes, non-string and empty arguments, and an empty argv', async () => {
+    const cases = [
+      'checks:\n  - { id: lint, kind: lint, argv: [node, "a\\0b"] }\n',
+      'checks:\n  - { id: lint, kind: lint, argv: [node, 1] }\n',
+      'checks:\n  - { id: lint, kind: lint, argv: [node, ""] }\n',
+      'checks:\n  - { id: lint, kind: lint, argv: [] }\n',
+    ];
+
+    for (const yaml of cases) {
+      const root = await createRoot({ 'config.yml': yaml });
+      expect(await loadConfig(root), yaml).toMatchObject({
+        ok: false,
+        error: { code: 'E_CONFIG_INVALID' },
+      });
+    }
+  });
+
+  it('refuses reserved test flags written in the --flag=value form too', async () => {
+    const root = await createRoot({
+      'config.yml':
+        'runner:\n  kind: vitest\n  version: 5.1.0\n  argv: [node, vitest.mjs, run, --reporter=json]\n  timeout_seconds: 600\n',
+    });
+
+    expect(await loadConfig(root)).toMatchObject({
+      ok: false,
+      error: {
+        code: 'E_CONFIG_INVALID',
+        message: expect.stringContaining('runner.argv') as string,
+      },
+    });
+  });
+
+  it('merges tier and persona-tier overrides: the local layer replaces a whole tier list, and nothing is concatenated', async () => {
+    const root = await createRoot({
+      'config.yml': 'tiers:\n  cheap: [alpha-1, beta-2]\npersona_tiers:\n  implementer: medium\n',
+      'config.local.yml': 'tiers:\n  cheap: [gamma-3]\n',
+    });
+
+    expect(await loadConfig(root)).toMatchObject({
+      ok: true,
+      data: { tiers: { cheap: ['gamma-3'] }, persona_tiers: { implementer: 'medium' } },
+    });
+  });
+
+  it('refuses a placeholder or non-opaque model id in a tier override, naming the key', async () => {
+    const placeholder = await createRoot({ 'config.yml': 'tiers:\n  high: ["<high-model-id>"]\n' });
+    const spaced = await createRoot({ 'config.yml': 'tiers:\n  high: ["two words"]\n' });
+
+    expect(await loadConfig(placeholder)).toMatchObject({
+      ok: false,
+      error: {
+        code: 'E_CONFIG_INVALID',
+        message: expect.stringContaining('placeholder') as string,
+      },
+    });
+    expect(await loadConfig(spaced)).toMatchObject({
+      ok: false,
+      error: { code: 'E_CONFIG_INVALID', message: expect.stringContaining('tiers.high') as string },
     });
   });
 

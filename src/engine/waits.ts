@@ -1,10 +1,10 @@
-import type { GateKind, GoalPhase, Stage, State, WaitReason } from './schemas.js';
 import { DEFAULT_GRAPH } from './stage-graph.js';
+import { withoutRuns } from './runs.js';
+import type { GateKind, GoalPhase, Run, Stage, State, WaitReason } from './schemas.js';
 
 export interface ResumeInputs {
   boot_id: string;
   fresh_run_id: string;
-  run_boot_id?: string;
 }
 
 export type ResumeAction =
@@ -24,7 +24,8 @@ export type ResumeAction =
 export interface ResumeResult {
   state: State;
   action: ResumeAction;
-  discarded_run_id?: string;
+  /** Present only when this resume discarded Runs issued by an older boot. */
+  discarded_run_ids?: string[];
 }
 
 const gateKinds: Partial<Record<WaitReason, GateKind>> = {
@@ -46,52 +47,59 @@ function resumeWait(state: State): ResumeResult | undefined {
   return { state, action: { type: 'open_gate', kind } };
 }
 
-function resumeRun(state: State, inputs: ResumeInputs): ResumeResult | undefined {
-  if (!state.run || inputs.run_boot_id === undefined || inputs.run_boot_id === inputs.boot_id) {
-    return undefined;
-  }
-
-  const stage = state.run.stage;
-  const persona = state.run.persona;
+function runAction(run: Run, state: State): ResumeAction {
   const cursor = state.cursor;
-  const run = { id: inputs.fresh_run_id, stage, persona };
   return {
-    state: { ...state, run },
-    action: {
-      type: 'run_persona',
-      run_id: inputs.fresh_run_id,
-      stage,
-      persona,
-      ...(cursor ? { goal: cursor.goal, phase: cursor.phase } : {}),
-    },
-    discarded_run_id: state.run.id,
+    type: 'run_persona',
+    run_id: run.id,
+    stage: run.stage,
+    persona: run.persona,
+    ...(cursor ? { goal: cursor.goal, phase: cursor.phase } : {}),
   };
 }
 
-export function resumeTicket(state: State, inputs: ResumeInputs): ResumeResult {
-  const wait = resumeWait(state);
-  if (wait) return wait;
+function withDiscarded(result: ResumeResult, discarded: readonly string[]): ResumeResult {
+  return discarded.length === 0 ? result : { ...result, discarded_run_ids: [...discarded] };
+}
 
-  const run = resumeRun(state, inputs);
-  if (run) return run;
-
+/** A Goal Phase whose Run was lost: the stored cursor names the Stage that must run again. */
+function cursorNeedsRun(state: State): boolean {
   const cursor = state.cursor;
-  if (cursor && state.stage === `implement:${cursor.phase}`) {
-    const persona = DEFAULT_GRAPH.stages[state.stage]?.persona;
-    if (!persona) return { state, action: { type: 'continue' } };
-    const run = { id: inputs.fresh_run_id, stage: state.stage, persona };
-    return {
-      state: { ...state, run },
-      action: {
-        type: 'run_persona',
-        run_id: inputs.fresh_run_id,
-        stage: state.stage,
-        persona,
-        goal: cursor.goal,
-        phase: cursor.phase,
-      },
+  return cursor !== undefined && state.stage === `implement:${cursor.phase}`;
+}
+
+/**
+ * Pure resume decision. Runs whose own `boot_id` differs from this boot lose their authority first,
+ * even while the Ticket waits, and their ids are returned. The caller must durably journal the
+ * discard and restore effects for those ids BEFORE it applies the returned State. Otherwise: a wait
+ * short-circuits with its action; else a live Run of this boot is reused; else one fresh Run is
+ * issued for the saved Stage when the Stage has a Persona and was interrupted by a discarded Run or
+ * sits at its Goal Phase. This function performs no I/O and discards nothing itself.
+ */
+export function resumeTicket(state: State, inputs: ResumeInputs): ResumeResult {
+  const discarded = Object.values(state.runs)
+    .filter((run) => run.boot_id !== inputs.boot_id)
+    .map((run) => run.id);
+  const runs = withoutRuns(state.runs, (run) => run.boot_id !== inputs.boot_id);
+  const kept: State = { ...state, runs };
+
+  const wait = resumeWait(kept);
+  if (wait) return withDiscarded(wait, discarded);
+
+  const live = Object.values(runs).find((run) => run.stage === state.stage);
+  if (live) return withDiscarded({ state: kept, action: runAction(live, state) }, discarded);
+
+  const persona = DEFAULT_GRAPH.stages[state.stage]?.persona;
+  if ((discarded.length > 0 || cursorNeedsRun(state)) && persona) {
+    const fresh: Run = {
+      id: inputs.fresh_run_id,
+      stage: state.stage,
+      persona,
+      boot_id: inputs.boot_id,
     };
+    const issued: State = { ...kept, runs: { ...runs, [fresh.id]: fresh } };
+    return withDiscarded({ state: issued, action: runAction(fresh, state) }, discarded);
   }
 
-  return { state, action: { type: 'continue' } };
+  return withDiscarded({ state: kept, action: { type: 'continue' } }, discarded);
 }

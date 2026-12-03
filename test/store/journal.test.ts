@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ServerRecord } from '../../src/engine/schemas.js';
 import { appendMemlog, countMemlogEntries } from '../../src/store/append-log.js';
 import { nodeFileLayer, type FileLayer } from '../../src/store/file-layer.js';
-import { createJournal } from '../../src/store/journal.js';
+import { createJournal, type JournalEffectRequest } from '../../src/store/journal.js';
 import { commitRecord, loadRecord } from '../../src/store/record.js';
 
 const REPO = 'repo-a';
@@ -20,7 +20,7 @@ async function createHome(): Promise<string> {
 
 function makeRecord(): ServerRecord {
   return {
-    state: { stage: 'spec', waits: [] },
+    state: { stage: 'spec', waits: [], runs: {} },
     boot_id: 'boot-1',
     counters: { phase: {}, goal: {}, ticket: { patch_loops: 0, ask_human: 0 }, gate: {} },
     next_ids: {},
@@ -32,6 +32,7 @@ function makeRecord(): ServerRecord {
     pending_gates: [],
     run_reports: {},
     snapshots: {},
+    overrides: {},
   };
 }
 
@@ -231,7 +232,11 @@ describe('ordered effect journal', () => {
 
     let committed = false;
     const commit = journal
-      .commitTransition(TICKET, { ...makeRecord(), state: { stage: 'plan', waits: [] } }, [])
+      .commitTransition(
+        TICKET,
+        { ...makeRecord(), state: { stage: 'plan', waits: [], runs: {} } },
+        [],
+      )
       .then(() => {
         committed = true;
       });
@@ -345,5 +350,158 @@ describe('Memlog line count and resume (journal)', () => {
     await rm(memlog);
 
     await expect(journal.resumePending(TICKET)).rejects.toMatchObject({ code: 'E_RECORD_CORRUPT' });
+  });
+});
+
+describe('typed effect payloads (journal)', () => {
+  const discardPayload = { run_id: 'R-2', tree: 'b'.repeat(40), ref: 'refs/agentflow/discard/R-2' };
+
+  it('persists a discard_ref payload with its row and hands the same payload to a fresh journal after a crash', async () => {
+    const home = await createHome();
+    const crashing = createJournal({
+      home,
+      repoId: REPO,
+      makeKey: sequentialKeys(),
+      execute: async () => {
+        throw new Error('crash after ref creation');
+      },
+    });
+
+    await expect(
+      crashing.commitTransition(TICKET, makeRecord(), [
+        { kind: 'discard_ref', payload: discardPayload },
+      ]),
+    ).rejects.toThrow('crash after ref creation');
+    expect(await loadRecord(home, REPO, TICKET)).toMatchObject({
+      ok: true,
+      data: {
+        pending: [{ kind: 'discard_ref', key: 'E-1', done: false, payload: discardPayload }],
+      },
+    });
+
+    const executed: unknown[] = [];
+    const fresh = createJournal({
+      home,
+      repoId: REPO,
+      execute: async (effect) => {
+        executed.push(effect);
+      },
+    });
+    await fresh.resumePending(TICKET);
+
+    expect(executed).toEqual([
+      { kind: 'discard_ref', key: 'E-1', done: false, payload: discardPayload },
+    ]);
+  });
+
+  it('refuses a restore_snapshot request without a payload before anything is written', async () => {
+    const home = await createHome();
+    const journal = createJournal({ home, repoId: REPO, execute: async () => {} });
+    const bare = [{ kind: 'restore_snapshot' }] as unknown as JournalEffectRequest[];
+
+    await expect(journal.commitTransition(TICKET, makeRecord(), bare)).rejects.toThrow();
+    expect(await loadRecord(home, REPO, TICKET)).toMatchObject({ ok: false });
+  });
+});
+
+async function loadedData(home: string): Promise<ServerRecord> {
+  const loaded = await loadRecord(home, REPO, TICKET);
+  if (!loaded.ok) throw new Error(loaded.error.message);
+  return loaded.data;
+}
+
+describe('compare-and-set commit (journal)', () => {
+  it('refuses a commit whose expected record was overwritten, keeping the intervening record and running no effect', async () => {
+    const home = await createHome();
+    const memlog = join(home, 'memlog.md');
+    await appendMemlog(memlog, {
+      timestamp: '2026-11-18T00:00:00.000Z',
+      row_id: 'G-1',
+      message: 'one',
+    });
+    await commitRecord(home, REPO, TICKET, makeRecord());
+    const expected = await loadedData(home);
+    await commitRecord(home, REPO, TICKET, { ...expected, next_ids: { run: 7 } });
+    const executed: string[] = [];
+    const journal = createJournal({
+      home,
+      repoId: REPO,
+      memlogPath: () => memlog,
+      execute: async (effect) => {
+        executed.push(effect.kind);
+      },
+    });
+
+    await expect(
+      journal.commitTransition(
+        TICKET,
+        { ...expected, state: { stage: 'plan', waits: [], runs: {} } },
+        [{ kind: 'push' }],
+        expected,
+      ),
+    ).rejects.toMatchObject({ code: 'E_INVALID_TRANSITION' });
+
+    expect(executed).toEqual([]);
+    expect(await loadedData(home)).toMatchObject({
+      next_ids: { run: 7 },
+      state: { stage: 'spec' },
+      pending: [],
+    });
+    expect(countMemlogEntries(await readFile(memlog, 'utf8'))).toBe(1);
+  });
+
+  it('keeps an unfinished journal row in order before the new effects instead of dropping it', async () => {
+    const home = await createHome();
+    await commitRecord(home, REPO, TICKET, {
+      ...makeRecord(),
+      pending: [{ kind: 'legacy', key: 'L-1', done: false }],
+    });
+    const expected = await loadedData(home);
+    const executed: string[] = [];
+    const journal = createJournal({
+      home,
+      repoId: REPO,
+      makeKey: sequentialKeys(),
+      execute: async (effect) => {
+        executed.push(effect.kind);
+      },
+    });
+
+    await journal.commitTransition(TICKET, expected, [{ kind: 'push' }], expected);
+
+    expect(executed).toEqual(['legacy', 'push']);
+    expect(await loadedData(home)).toMatchObject({
+      pending: [
+        { kind: 'legacy', key: 'L-1', done: true },
+        { kind: 'push', key: 'E-1', done: true },
+      ],
+    });
+  });
+
+  it('applies a commit whose expected record matches and runs its effects in order', async () => {
+    const home = await createHome();
+    await commitRecord(home, REPO, TICKET, makeRecord());
+    const expected = await loadedData(home);
+    const executed: string[] = [];
+    const journal = createJournal({
+      home,
+      repoId: REPO,
+      execute: async (effect) => {
+        executed.push(effect.kind);
+      },
+    });
+
+    await journal.commitTransition(
+      TICKET,
+      { ...expected, state: { stage: 'plan', waits: [], runs: {} } },
+      [{ kind: 'push' }, { kind: 'commit' }],
+      expected,
+    );
+
+    expect(executed).toEqual(['push', 'commit']);
+    expect(await loadedData(home)).toMatchObject({
+      state: { stage: 'plan' },
+      pending: [{ done: true }, { done: true }],
+    });
   });
 });
