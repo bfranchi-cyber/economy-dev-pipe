@@ -302,7 +302,11 @@ describe('escalation Gate approval', () => {
         state: {
           stage: 'escalation_run',
           runs: {
-            [ISSUED_RUN_ID]: { stage: 'escalation_run', persona: 'escalation', model: 'medium-model' },
+            [ISSUED_RUN_ID]: {
+              stage: 'escalation_run',
+              persona: 'escalation',
+              model: 'medium-model',
+            },
           },
         },
       },
@@ -332,7 +336,12 @@ describe('escalation Gate approval', () => {
       ok: true,
       data: {
         type: 'run_persona',
-        run: { id: ISSUED_RUN_ID, stage: 'escalation_run', persona: 'escalation', model: 'medium-model' },
+        run: {
+          id: ISSUED_RUN_ID,
+          stage: 'escalation_run',
+          persona: 'escalation',
+          model: 'medium-model',
+        },
       },
     });
   });
@@ -457,7 +466,8 @@ describe('escalation Persona tool set', () => {
     const harness = await createRunHarness();
     const loaded = await loadPersonas(harness.root);
     if (!loaded.ok) throw new Error(loaded.error.message);
-    const toolsOf = (persona: string) => [...(loaded.data.personas.get(persona)?.tools ?? [])].sort();
+    const toolsOf = (persona: string) =>
+      [...(loaded.data.personas.get(persona)?.tools ?? [])].sort();
 
     expect(toolsOf('escalation')).toEqual(toolsOf('implementer'));
     expect(toolsOf('escalation')).toEqual(
@@ -471,9 +481,9 @@ describe('escalation Persona tool set', () => {
         'ask_human',
       ]),
     );
-    expect(authorizeToolCall(loaded.data, { persona: 'escalation' }, 'state_advance')).toMatchObject(
-      { ok: false, error: { code: 'E_NOT_AUTHORIZED' } },
-    );
+    expect(
+      authorizeToolCall(loaded.data, { persona: 'escalation' }, 'state_advance'),
+    ).toMatchObject({ ok: false, error: { code: 'E_NOT_AUTHORIZED' } });
   });
 });
 
@@ -495,7 +505,9 @@ describe('escalation result routing', () => {
 
       expect(result).toMatchObject({
         ok: true,
-        data: { report: { run_id: ESCALATION_RUN_ID, status: 0, commit: { sha: expect.any(String) } } },
+        data: {
+          report: { run_id: ESCALATION_RUN_ID, status: 0, commit: { sha: expect.any(String) } },
+        },
       });
       const record = await recordOf(harness, RUN_KEY);
       expect(record.state.stage).toBe(next);
@@ -566,11 +578,18 @@ describe('escalation Run retries (status 1)', () => {
 
     const result = await failedAttempt(harness);
 
-    expect(result).toMatchObject({ ok: true, data: { report: { run_id: ESCALATION_RUN_ID, status: 1 } } });
+    expect(result).toMatchObject({
+      ok: true,
+      data: { report: { run_id: ESCALATION_RUN_ID, status: 1 } },
+    });
     const record = await recordOf(harness, RUN_KEY);
     const runs = Object.values(record.state.runs);
     expect(runs).toHaveLength(1);
-    expect(runs[0]).toMatchObject({ stage: 'escalation_run', persona: 'escalation', model: 'high-model' });
+    expect(runs[0]).toMatchObject({
+      stage: 'escalation_run',
+      persona: 'escalation',
+      model: 'high-model',
+    });
     expect(runs[0]?.id).not.toBe(ESCALATION_RUN_ID);
     expect(record.state.stage).toBe('escalation_run');
     expect(record.escalation_attempts).toBe(1);
@@ -584,7 +603,10 @@ describe('escalation Run retries (status 1)', () => {
 
     const directive = await stateTools(harness).state_get({ key: RUN_KEY });
 
-    expect(directive).toMatchObject({ ok: true, data: { type: 'run_persona', run: { persona: 'escalation' } } });
+    expect(directive).toMatchObject({
+      ok: true,
+      data: { type: 'run_persona', run: { persona: 'escalation' } },
+    });
   });
 
   it('raises Ask Human loop_checkpoint when the failure reaches the checkpoint limit, and resets the count', async () => {
@@ -676,7 +698,10 @@ describe('a still-stuck escalation Run reopens the Gate with its own Handoff (G-
     const regate = await gate.gate_request({ key: RUN_KEY });
     expect(regate).toMatchObject({
       ok: true,
-      data: { kind: 'escalation', content: expect.stringContaining('Still stuck: which cache owns the key?') },
+      data: {
+        kind: 'escalation',
+        content: expect.stringContaining('Still stuck: which cache owns the key?'),
+      },
     });
     if (!regate.ok || !('content' in regate.data)) throw new Error('no reopened Gate content');
     expect(regate.data.content).not.toContain('Which module owns the retry policy?');

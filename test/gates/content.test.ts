@@ -74,7 +74,9 @@ describe('gateContent', () => {
         correctCourse: false,
       },
     });
-    expect(content).toContain('reason: stuck; attempts: tried A; tried B; ask: Which module owns retries?');
+    expect(content).toContain(
+      'reason: stuck; attempts: tried A; tried B; ask: Which module owns retries?',
+    );
     expect(content).toContain(
       'Target model choices (the first is pre-selected): high-model, haiku-5.5, medium-model',
     );

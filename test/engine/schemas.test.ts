@@ -709,11 +709,18 @@ describe('B7 Batch A: Review Bundle, result, Handoff and escalation contracts', 
   };
 
   it('validates a Review Bundle fact, with optional shared ACs for a split bundle', () => {
-    const split = { ...reviewBundle, run_id: 'R-11', path: 'review-bundle-2.md', shares_acs: ['AC-1'] };
+    const split = {
+      ...reviewBundle,
+      run_id: 'R-11',
+      path: 'review-bundle-2.md',
+      shares_acs: ['AC-1'],
+    };
 
     expect(ReviewBundleFactSchema.parse(reviewBundle)).toEqual(reviewBundle);
     expect(ReviewBundleFactSchema.parse(split)).toEqual(split);
-    expect(() => ReviewBundleFactSchema.parse({ ...reviewBundle, goal: 'Goal1' })).toThrow(ZodError);
+    expect(() => ReviewBundleFactSchema.parse({ ...reviewBundle, goal: 'Goal1' })).toThrow(
+      ZodError,
+    );
     expect(() => ReviewBundleFactSchema.parse({ ...reviewBundle, shares_acs: ['AC-x'] })).toThrow(
       ZodError,
     );
@@ -726,9 +733,9 @@ describe('B7 Batch A: Review Bundle, result, Handoff and escalation contracts', 
 
     expect(RecordSchema.parse(filed).review_bundles).toEqual({ 'R-10': reviewBundle });
     expect(RecordSchema.parse(recordWithoutBatchA).review_bundles).toEqual({});
-    expect(() => RecordSchema.parse({ ...filed, review_bundles: { 'R-99': reviewBundle } })).toThrow(
-      ZodError,
-    );
+    expect(() =>
+      RecordSchema.parse({ ...filed, review_bundles: { 'R-99': reviewBundle } }),
+    ).toThrow(ZodError);
   });
 
   it('accepts a Reviewer result with one entry per AC and a named gap for every non-met verdict', () => {
@@ -751,7 +758,9 @@ describe('B7 Batch A: Review Bundle, result, Handoff and escalation contracts', 
 
   it('refuses a Reviewer entry that is not met but names no gap', () => {
     expect(() =>
-      ReviewerResultSchema.parse([{ ac_id: 'AC-2', verdict: 'missing', evidence: 'src/ticket.ts' }]),
+      ReviewerResultSchema.parse([
+        { ac_id: 'AC-2', verdict: 'missing', evidence: 'src/ticket.ts' },
+      ]),
     ).toThrow(ZodError);
     expect(() =>
       ReviewerResultSchema.parse([
@@ -785,7 +794,8 @@ describe('B7 Batch A: Review Bundle, result, Handoff and escalation contracts', 
         per_ac: [
           {
             ac_id: 'AC-2',
-            resolution: 'R-11 says partial and R-12 says met; the stricter verdict, partial, stands.',
+            resolution:
+              'R-11 says partial and R-12 says met; the stricter verdict, partial, stands.',
           },
         ],
       },
@@ -828,7 +838,11 @@ describe('B7 Batch A: Review Bundle, result, Handoff and escalation contracts', 
 
     expect(EscalationResultSchema.parse(resolved)).toEqual(resolved);
     expect(
-      EscalationResultSchema.parse({ status: 'cannot', summary: 'Spec conflict.', files_changed: [] }),
+      EscalationResultSchema.parse({
+        status: 'cannot',
+        summary: 'Spec conflict.',
+        files_changed: [],
+      }),
     ).toMatchObject({ status: 'cannot' });
     expect(() => EscalationResultSchema.parse({ ...resolved, status: 'done' })).toThrow(ZodError);
     expect(() => EscalationResultSchema.parse({ ...resolved, summary: '' })).toThrow(ZodError);
@@ -847,7 +861,9 @@ describe('B7 Batch A: Review Bundle, result, Handoff and escalation contracts', 
       type: 'synthesize_dispatch',
     });
     for (const bundle_count of [0, -1, 1.5]) {
-      expect(() => EventSchema.parse({ type: 'validate_dispatch', bundle_count })).toThrow(ZodError);
+      expect(() => EventSchema.parse({ type: 'validate_dispatch', bundle_count })).toThrow(
+        ZodError,
+      );
     }
     expect(() => EventSchema.parse({ type: 'synthesize_dispatch', extra: true })).toThrow(ZodError);
     expect(

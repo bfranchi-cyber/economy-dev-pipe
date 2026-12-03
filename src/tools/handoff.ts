@@ -168,7 +168,10 @@ export function createHandoffTools(options: HandoffToolsOptions) {
   async function discardRefsOf(key: string, runId: string): Promise<string[]> {
     const ref = discardRefName(key, runId);
     const listed = unwrapGit(await repo.run(['for-each-ref', '--format=%(refname)', ref]));
-    return listed.split('\n').map((line) => line.trim()).filter((line) => line === ref);
+    return listed
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line === ref);
   }
 
   /** The Handoff a Run stores: validated, written to handoffs/H-n.yml, then recorded under its id. */

@@ -33,10 +33,7 @@ const REVIEWER_RESULTS = [
 
 describe('the Synthesizer recipe', () => {
   it('gives the Synthesizer the Reviewer results and the memlog, not the raw review bundles', () => {
-    expect(findBundleRecipe('synthesizer', null)?.sources).toEqual([
-      'reviewerResults',
-      'memlog',
-    ]);
+    expect(findBundleRecipe('synthesizer', null)?.sources).toEqual(['reviewerResults', 'memlog']);
   });
 
   it('builds the Synthesizer bundle from every Reviewer result, delimited as data and within budget', () => {
@@ -60,15 +57,15 @@ describe('the Synthesizer recipe', () => {
     expect(bundle.text.endsWith('1. run_report')).toBe(true);
     const reviewerSection = bundle.sections.find((section) => section.source === 'reviewerResults');
     expect(reviewerSection?.truncated).toBe(false);
-    const contextBudget =
-      BUDGET_TOKENS.framework + WORK_BUDGET_TOKENS + BUDGET_TOKENS.memlog + 50;
+    const contextBudget = BUDGET_TOKENS.framework + WORK_BUDGET_TOKENS + BUDGET_TOKENS.memlog + 50;
     expect(estimateTokens(bundle.text)).toBeLessThanOrEqual(contextBudget);
   });
 
   it('truncates an oversized Reviewer result list to the work budget with a marker, never silently', () => {
-    const oversized = Array.from({ length: 400 }, (_, index) => `- AC-${index} met: line ${index}`).join(
-      '\n',
-    );
+    const oversized = Array.from(
+      { length: 400 },
+      (_, index) => `- AC-${index} met: line ${index}`,
+    ).join('\n');
 
     const bundle = requireOk(
       buildBundle({

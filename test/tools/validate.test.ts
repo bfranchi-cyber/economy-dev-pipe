@@ -7,7 +7,11 @@ import type { Plan, ServerRecord, Stage } from '../../src/engine/schemas.js';
 import { takeSnapshot } from '../../src/git/snapshot.js';
 import { createRunTools } from '../../src/tools/run.js';
 import { createStateTools } from '../../src/tools/state.js';
-import { BASELINE_SNAPSHOT, LAST_END_SNAPSHOT, loadSettings } from '../../src/tools/tool-support.js';
+import {
+  BASELINE_SNAPSHOT,
+  LAST_END_SNAPSHOT,
+  loadSettings,
+} from '../../src/tools/tool-support.js';
 import { getRepoPaths } from '../../src/workspace/paths.js';
 import { writeDocument } from '../../src/workspace/documents.js';
 import {
@@ -128,12 +132,16 @@ const METT = [{ ac_id: 'AC-1', verdict: 'met', evidence: 'src/a.ts returns 42' }
 const MET2 = [{ ac_id: 'AC-2', verdict: 'met', evidence: 'src/b.ts returns 42' }] as const;
 
 /** Dispatches the two Reviewers and returns their Run ids in dispatch order. */
-async function dispatchedReviewers(tools: ReturnType<typeof toolsFor>): Promise<string[]> {
+async function dispatchedReviewers(tools: ReturnType<typeof toolsFor>): Promise<[string, string]> {
   const directive = dataOf<{ type: string; runs: { id: string }[] }>(
     await tools.state.state_get({ key: RUN_KEY }),
   );
   expect(directive.type).toBe('run_personas');
-  return directive.runs.map((run) => run.id);
+  const [first, second] = directive.runs.map((run) => run.id);
+  if (first === undefined || second === undefined) {
+    throw new Error('Expected exactly two dispatched Reviewer Runs.');
+  }
+  return [first, second];
 }
 
 describe('validate dispatch (FR-22)', () => {
@@ -319,7 +327,12 @@ describe('validate reports (FR-22, FR-23)', () => {
       result: {
         kind: 'reviewer',
         entries: [
-          { ac_id: 'AC-2', verdict: 'partial', evidence: 'src/b.ts has no answer yet', gaps: ['AC-2 answer is missing'] },
+          {
+            ac_id: 'AC-2',
+            verdict: 'partial',
+            evidence: 'src/b.ts has no answer yet',
+            gaps: ['AC-2 answer is missing'],
+          },
         ],
       },
     });
@@ -399,7 +412,12 @@ describe('validate retries and checkpoints (FR-22, FR-23)', () => {
     const tools = toolsFor(harness);
     const [first, second] = await dispatchedReviewers(tools);
 
-    await tools.run.run_report({ key: RUN_KEY, run_id: first, status: 1, summary: 'could not read it' });
+    await tools.run.run_report({
+      key: RUN_KEY,
+      run_id: first,
+      status: 1,
+      summary: 'could not read it',
+    });
     await tools.run.run_report({
       key: RUN_KEY,
       run_id: second,
@@ -466,7 +484,12 @@ describe('validate retries and checkpoints (FR-22, FR-23)', () => {
     const tools = toolsFor(harness);
     const [first, second] = await dispatchedReviewers(tools);
     const synthesizer = await reviewedBoth(tools, first, second);
-    await tools.run.run_report({ key: RUN_KEY, run_id: synthesizer, status: 1, summary: 'could not finish' });
+    await tools.run.run_report({
+      key: RUN_KEY,
+      run_id: synthesizer,
+      status: 1,
+      summary: 'could not finish',
+    });
 
     const directive = dataOf<{ type: string; run: { id: string; persona: string } }>(
       await tools.state.state_get({ key: RUN_KEY }),
@@ -549,7 +572,9 @@ describe('validate re-entry', () => {
     const runs = await dispatchedReviewers(tools);
 
     expect(runs).toHaveLength(2);
-    expect(Object.keys((await recordOf(harness, RUN_KEY)).review_bundles).sort()).toEqual(runs.sort());
+    expect(Object.keys((await recordOf(harness, RUN_KEY)).review_bundles).sort()).toEqual(
+      runs.sort(),
+    );
     // Two real-git dispatches sit at the 15s default on a loaded machine; the timeout is raised, the assertions are not.
   }, 60_000);
 });

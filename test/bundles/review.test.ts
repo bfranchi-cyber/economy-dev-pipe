@@ -26,7 +26,10 @@ function goalOf(id: string, acs: string[], files: string[]): Goal {
 
 /** A one-hunk patch for `path` with `lines` added lines, each `width` characters wide. */
 function patchOf(path: string, lines: number, width = 20, marker = 'line'): string {
-  const body = Array.from({ length: lines }, (_, index) => `+${marker} ${index} ${'x'.repeat(width)}`);
+  const body = Array.from(
+    { length: lines },
+    (_, index) => `+${marker} ${index} ${'x'.repeat(width)}`,
+  );
   return [
     `diff --git a/${path} b/${path}`,
     `--- a/${path}`,
@@ -139,7 +142,7 @@ describe('planReviewBundles: splitting', () => {
 });
 
 describe('planReviewBundles: content', () => {
-  it('lists every AC a bundle covers and includes only that Goal\'s AC text, never another Goal\'s', () => {
+  it("lists every AC a bundle covers and includes only that Goal's AC text, never another Goal's", () => {
     const plan = requireOk(planReviewBundles(input(), CONFIG));
     const first = bundleFor(plan, 'G1');
 
@@ -159,8 +162,22 @@ describe('planReviewBundles: content', () => {
 
   it('includes the Trace Matrix rows for its ACs only', () => {
     const traceRows: ChainRow[] = [
-      { ac: 'AC-1', goal: 'G1', item: 'I1.1', scenario_id: 'S1.I1.1.1', status: 'covered', titles: [] },
-      { ac: 'AC-2', goal: 'G2', item: 'I2.1', scenario_id: 'S2.I2.1.1', status: 'covered', titles: [] },
+      {
+        ac: 'AC-1',
+        goal: 'G1',
+        item: 'I1.1',
+        scenario_id: 'S1.I1.1.1',
+        status: 'covered',
+        titles: [],
+      },
+      {
+        ac: 'AC-2',
+        goal: 'G2',
+        item: 'I2.1',
+        scenario_id: 'S2.I2.1.1',
+        status: 'covered',
+        titles: [],
+      },
     ];
     const plan = requireOk(planReviewBundles(input({ traceRows }), CONFIG));
     const first = bundleFor(plan, 'G1');
@@ -207,7 +224,9 @@ describe('planReviewBundles: content', () => {
 
   it('redacts secrets from the diff before the bundle is built', () => {
     const patch = patchOf('src/a.ts', 1).replace('+line 0', '+api_key=sk-SECRET123');
-    const plan = requireOk(planReviewBundles(input({ changes: [{ path: 'src/a.ts', patch }] }), CONFIG));
+    const plan = requireOk(
+      planReviewBundles(input({ changes: [{ path: 'src/a.ts', patch }] }), CONFIG),
+    );
 
     expect(bundleFor(plan, 'G1').text).not.toContain('SECRET123');
   });

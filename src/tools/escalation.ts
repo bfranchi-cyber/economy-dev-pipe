@@ -21,7 +21,6 @@ import {
   loadPersonas,
   resolveTierModels,
   type Persona,
-  type PersonaConfig,
   type ResolvedTiers,
 } from '../workspace/personas.js';
 import { checkpointLimitOf, raiseLoopCheckpoint } from './checkpoint.js';
@@ -289,15 +288,16 @@ export async function reportFailedEscalation(
   const runId = report.run_id;
   const failed = Object.hasOwn(record.state.runs, runId) ? record.state.runs[runId] : undefined;
   const start = record.snapshots[startSnapshotKey(runId)];
-  if (failed === undefined || start === undefined) {
+  if (failed === undefined || start?.id === undefined) {
     throw new ToolFailure('E_STALE_RUN', `Run ${runId} is not an active escalation Run.`);
   }
+  const startTreeId = start.id;
   const attempts = (record.escalation_attempts ?? 0) + 1;
   const limit = await checkpointLimitOf(context.root);
   const current = unwrapGit(await takeSnapshot(context.repo, { now: context.now }));
   const pinned: Snapshot = {
     ...current,
-    paths: unwrapGit(await diffSnapshots(context.repo, start.id, current.id)),
+    paths: unwrapGit(await diffSnapshots(context.repo, startTreeId, current.id)),
   };
   const remaining = withoutRuns(record.state.runs, (run) => run.id === runId);
   const memlog = getRepoPaths(context.home, context.repoId, key).memlog;

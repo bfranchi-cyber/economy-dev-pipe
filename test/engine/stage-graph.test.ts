@@ -467,7 +467,10 @@ const escalationRetargets: Record<string, Partial<(typeof catalog)[number]>> = {
 
 describe('stage graph', () => {
   it.each(catalog)('$id matches its FR-4 row', (entry) => {
-    const { id, from, event, condition, to, owner } = { ...entry, ...escalationRetargets[entry.id] };
+    const { id, from, event, condition, to, owner } = {
+      ...entry,
+      ...escalationRetargets[entry.id],
+    };
     expect(row(id)).toMatchObject({ from, event, condition, to, owner });
   });
 
@@ -483,7 +486,10 @@ describe('stage graph', () => {
   });
 
   it('defines escalation_run as a persona-owned Stage separate from the escalation Gate', () => {
-    expect(DEFAULT_GRAPH.stages.escalation_run).toEqual({ owner: 'persona', persona: 'escalation' });
+    expect(DEFAULT_GRAPH.stages.escalation_run).toEqual({
+      owner: 'persona',
+      persona: 'escalation',
+    });
     expect(DEFAULT_GRAPH.stages.escalation).toEqual({ owner: 'gate' });
   });
 

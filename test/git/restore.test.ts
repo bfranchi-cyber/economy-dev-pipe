@@ -82,6 +82,8 @@ function makeRecord(): ServerRecord {
     run_reports: {},
     snapshots: {},
     overrides: {},
+    review_bundles: {},
+    handoffs: {},
   };
 }
 

@@ -299,7 +299,10 @@ describe('loadConfig', () => {
       'config.yml': 'review:\n  bundle_tokens:\n    cheap: 100\n  limit: 2\n',
     });
 
-    expect(await loadConfig(badTier)).toMatchObject({ ok: false, error: { code: 'E_CONFIG_INVALID' } });
+    expect(await loadConfig(badTier)).toMatchObject({
+      ok: false,
+      error: { code: 'E_CONFIG_INVALID' },
+    });
     expect(await loadConfig(unknownKey)).toMatchObject({
       ok: false,
       error: {

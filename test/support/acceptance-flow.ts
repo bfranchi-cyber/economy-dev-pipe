@@ -81,7 +81,8 @@ export async function currentRun(ws: AcceptanceWorkspace): Promise<Run> {
 
 /** Applies the stored report of one Run to State, by the Run id it reports; returns the State it settled to. */
 export async function advanceOn(ws: AcceptanceWorkspace, runId: string): Promise<State> {
-  return expectOk(await ws.ticket.state_advance({ key: ACCEPTANCE_KEY, report_run_id: runId })).state;
+  return expectOk(await ws.ticket.state_advance({ key: ACCEPTANCE_KEY, report_run_id: runId }))
+    .state;
 }
 
 /**

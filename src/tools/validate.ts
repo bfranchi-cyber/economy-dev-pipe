@@ -31,7 +31,7 @@ import { readDocument, writeDocument } from '../workspace/documents.js';
 import { getRepoPaths } from '../workspace/paths.js';
 import { loadPersonas } from '../workspace/personas.js';
 import { readCurrentPlan } from './doc.js';
-import { checkpointLimitOf, LOOP_CHECKPOINT_ROW_ID, raiseLoopCheckpoint } from './checkpoint.js';
+import { checkpointLimitOf, raiseLoopCheckpoint } from './checkpoint.js';
 import {
   BASELINE_SNAPSHOT,
   ToolFailure,
@@ -127,7 +127,10 @@ async function readTextDocument(ctx: ValidateContext, key: string, name: string)
     return (await readDocument(ctx.root, key, name, { fileLayer: ctx.fileLayer })).toString('utf8');
   } catch (error) {
     if (isMissingFile(error)) {
-      throw new ToolFailure('E_INVALID_TRANSITION', `Validate needs ${name}, which this Ticket lacks.`);
+      throw new ToolFailure(
+        'E_INVALID_TRANSITION',
+        `Validate needs ${name}, which this Ticket lacks.`,
+      );
     }
     throw error;
   }
@@ -144,15 +147,19 @@ async function traceRowsOf(ctx: ValidateContext, key: string): Promise<ChainRow[
 /** Every changed path since the baseline, each with its own unified diff, read from git. */
 async function changesOf(ctx: ValidateContext, record: ServerRecord): Promise<ReviewChange[]> {
   const baseline = record.snapshots[BASELINE_SNAPSHOT];
-  if (baseline === undefined) {
-    throw new ToolFailure('E_INVALID_TRANSITION', 'This Ticket has no baseline Snapshot to review against.');
+  if (baseline?.id === undefined) {
+    throw new ToolFailure(
+      'E_INVALID_TRANSITION',
+      'This Ticket has no baseline Snapshot to review against.',
+    );
   }
+  const baselineTreeId = baseline.id;
   const current = unwrapGit(await takeSnapshot(ctx.repo, { now: ctx.now }));
-  const paths = unwrapGit(await diffSnapshots(ctx.repo, baseline.id, current.id));
+  const paths = unwrapGit(await diffSnapshots(ctx.repo, baselineTreeId, current.id));
   return Promise.all(
     paths.map(async (path) => ({
       path,
-      patch: unwrapGit(await ctx.repo.run(['diff', baseline.id, current.id, '--', path])),
+      patch: unwrapGit(await ctx.repo.run(['diff', baselineTreeId, current.id, '--', path])),
     })),
   );
 }
@@ -203,7 +210,10 @@ export async function reviewTokenBudget(root: string): Promise<number> {
   const table = (await loadSettings(root)).review.bundle_tokens;
   const budget = Object.hasOwn(table, tier) ? table[tier] : undefined;
   if (budget === undefined) {
-    throw new ToolFailure('E_CONFIG_INVALID', `review.bundle_tokens.${tier} is not configured for the Reviewer Tier`);
+    throw new ToolFailure(
+      'E_CONFIG_INVALID',
+      `review.bundle_tokens.${tier} is not configured for the Reviewer Tier`,
+    );
   }
   return budget;
 }
@@ -242,7 +252,9 @@ async function dispatchReviewers(
     throw new ToolFailure('E_INVALID_TRANSITION', 'The Plan has no Goal to review.');
   }
   for (const [index, bundle] of planned.bundles.entries()) {
-    await writeDocument(ctx.root, key, reviewBundleName(index), bundle.text, { fileLayer: ctx.fileLayer });
+    await writeDocument(ctx.root, key, reviewBundleName(index), bundle.text, {
+      fileLayer: ctx.fileLayer,
+    });
   }
   const decision = decisionOrThrow(
     decide(
@@ -257,7 +269,10 @@ async function dispatchReviewers(
   planned.bundles.forEach((bundle, index) => {
     const run = runs[index];
     if (run === undefined) {
-      throw new ToolFailure('E_INVALID_TRANSITION', 'Validate dispatched fewer Runs than Review Bundles.');
+      throw new ToolFailure(
+        'E_INVALID_TRANSITION',
+        'Validate dispatched fewer Runs than Review Bundles.',
+      );
     }
     const fact: ReviewBundleFact = {
       run_id: run.id,
@@ -270,7 +285,9 @@ async function dispatchReviewers(
   const unassignedNote =
     planned.unassigned.length === 0
       ? []
-      : [`Validate left changed paths outside every Goal unreviewed: ${planned.unassigned.join(', ')}.`];
+      : [
+          `Validate left changed paths outside every Goal unreviewed: ${planned.unassigned.join(', ')}.`,
+        ];
   await appendLines(ctx, key, DISPATCH_ROW_ID, [
     `Validate dispatched ${runs.length} Reviewer Runs, one per Review Bundle.`,
     ...unassignedNote,
@@ -315,9 +332,13 @@ export async function reviewBundleTextOf(
   record: ServerRecord,
   runId: string,
 ): Promise<string | undefined> {
-  const fact = Object.hasOwn(record.review_bundles, runId) ? record.review_bundles[runId] : undefined;
+  const fact = Object.hasOwn(record.review_bundles, runId)
+    ? record.review_bundles[runId]
+    : undefined;
   if (fact === undefined) return undefined;
-  return (await readDocument(ctx.root, key, fact.path, { fileLayer: ctx.fileLayer })).toString('utf8');
+  return (await readDocument(ctx.root, key, fact.path, { fileLayer: ctx.fileLayer })).toString(
+    'utf8',
+  );
 }
 
 /**
@@ -373,9 +394,12 @@ async function retryReviewers(
   missing.forEach((fact, index) => {
     const run = runs[index];
     if (run === undefined) {
-      throw new ToolFailure('E_INVALID_TRANSITION', 'Validate re-dispatched fewer Runs than bundles.');
+      throw new ToolFailure(
+        'E_INVALID_TRANSITION',
+        'Validate re-dispatched fewer Runs than bundles.',
+      );
     }
-    delete reviewBundles[fact.run_id];
+    Reflect.deleteProperty(reviewBundles, fact.run_id);
     reviewBundles[run.id] = { ...fact, run_id: run.id };
   });
   await appendLines(ctx, key, DISPATCH_ROW_ID, [
@@ -442,7 +466,10 @@ async function reportFailedRun(
       ? stored.review_bundles[report.run_id]
       : undefined;
     if (fact === undefined) {
-      throw new ToolFailure('E_INVALID_TRANSITION', `Reviewer Run ${report.run_id} has no Review Bundle.`);
+      throw new ToolFailure(
+        'E_INVALID_TRANSITION',
+        `Reviewer Run ${report.run_id} has no Review Bundle.`,
+      );
     }
     const counted = {
       ...stored,
@@ -473,7 +500,12 @@ async function reviewerReported(
   status: 0 | 1,
 ): Promise<ServerRecord> {
   const decision = decisionOrThrow(
-    decide(stored.state, { type: 'reviewer_report', run_id: runId, status }, DEFAULT_GRAPH, decideInputs(ctx)),
+    decide(
+      stored.state,
+      { type: 'reviewer_report', run_id: runId, status },
+      DEFAULT_GRAPH,
+      decideInputs(ctx),
+    ),
   );
   return { ...stored, state: decision.state };
 }
@@ -489,7 +521,10 @@ function finalVerdicts(
 ): SynthesizerResult {
   const unknown = reported.find((verdict) => !goalIds.includes(verdict.goal_id));
   if (unknown !== undefined) {
-    throw new ToolFailure('E_BAD_INPUT', `The Synthesizer names Goal ${unknown.goal_id}, which the Plan does not have.`);
+    throw new ToolFailure(
+      'E_BAD_INPUT',
+      `The Synthesizer names Goal ${unknown.goal_id}, which the Plan does not have.`,
+    );
   }
   return goalIds.map((goalId): GoalVerdict => {
     const server = merged.find((verdict) => verdict.goal_id === goalId);
@@ -533,12 +568,18 @@ async function concludeValidate(
     merged,
     reported,
   );
-  await writeDocument(ctx.root, key, 'verdict.yml', stringify({ goals: verdicts }), { fileLayer: ctx.fileLayer });
+  await writeDocument(ctx.root, key, 'verdict.yml', stringify({ goals: verdicts }), {
+    fileLayer: ctx.fileLayer,
+  });
   const notPassing = verdicts.filter((verdict) => verdict.verdict !== 'pass');
   const event: Event =
     notPassing.length === 0
       ? { type: 'validate_result', result: 'met', goals: [] }
-      : { type: 'validate_result', result: 'partial', goals: notPassing.map((verdict) => verdict.goal_id) };
+      : {
+          type: 'validate_result',
+          result: 'partial',
+          goals: notPassing.map((verdict) => verdict.goal_id),
+        };
   const decision = decisionOrThrow(decide(stored.state, event, DEFAULT_GRAPH, decideInputs(ctx)));
   const head = notPassing.length === 0 ? unwrapGit(await ctx.repo.headSha()) : undefined;
   await appendLines(
@@ -546,7 +587,10 @@ async function concludeValidate(
     key,
     decision.row_id ?? 'validate_result',
     head === undefined
-      ? notPassing.map((verdict) => `Validate returned ${verdict.goal_id} to Green; gaps: ${verdict.gaps.join('; ')}.`)
+      ? notPassing.map(
+          (verdict) =>
+            `Validate returned ${verdict.goal_id} to Green; gaps: ${verdict.gaps.join('; ')}.`,
+        )
       : [`Validate passed every Goal; HEAD ${head} is validated.`],
   );
   return {
@@ -569,7 +613,10 @@ export async function reportValidateRun(
   record: ServerRecord,
   report: RunReport,
 ): Promise<ServerRecord> {
-  const stored: ServerRecord = { ...record, run_reports: { ...record.run_reports, [report.run_id]: report } };
+  const stored: ServerRecord = {
+    ...record,
+    run_reports: { ...record.run_reports, [report.run_id]: report },
+  };
   if (report.status === 1) return reportFailedRun(ctx, stored, report);
   const result = report.result;
   if (report.persona === REVIEWER_PERSONA) {
@@ -584,5 +631,8 @@ export async function reportValidateRun(
     }
     return concludeValidate(ctx, key, stored, result.entries);
   }
-  throw new ToolFailure('E_NOT_AUTHORIZED', `Persona ${report.persona} does not report at validate.`);
+  throw new ToolFailure(
+    'E_NOT_AUTHORIZED',
+    `Persona ${report.persona} does not report at validate.`,
+  );
 }

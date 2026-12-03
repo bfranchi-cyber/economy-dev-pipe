@@ -149,7 +149,11 @@ function diffPart(frame: Frame, files: readonly ReviewChange[], limit: number): 
 }
 
 /** One bundle's text: the fixed parts first, then the diff gets whatever budget they leave. */
-function renderPiece(frame: Frame, files: readonly ReviewChange[], shares?: readonly string[]): Part {
+function renderPiece(
+  frame: Frame,
+  files: readonly ReviewChange[],
+  shares?: readonly string[],
+): Part {
   const fixed = [
     factsPart(frame, files, shares),
     specPart(frame),

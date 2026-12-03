@@ -195,7 +195,7 @@ function conditionMatches(row: GraphRow, state: State, event: Event): boolean {
       return event.type === 'triage_result' && event.result === 'wrong_reason';
     case 'other_anomaly':
       return event.type === 'triage_result' && event.result === 'other_anomaly';
-      // A resolved escalation from a Goal Phase past Green is G-25's: it goes to the Checks.
+    // A resolved escalation from a Goal Phase past Green is G-25's: it goes to the Checks.
     case 'resolved':
       return isResolvedEscalation(event) && !isBeforeGreen(state);
     // A resolved escalation from Red or Triage re-enters triage (G-59): the Goal never reached Green.
@@ -311,11 +311,7 @@ function runEffect(stage: Stage, graph: StageGraph, inputs: DecideInputs): Effec
 type DispatchEvent = Extract<
   Event,
   {
-    type:
-      | 'validate_dispatch'
-      | 'synthesize_dispatch'
-      | 'reviewer_report'
-      | 'synthesizer_report';
+    type: 'validate_dispatch' | 'synthesize_dispatch' | 'reviewer_report' | 'synthesizer_report';
   }
 >;
 

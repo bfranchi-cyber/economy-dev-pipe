@@ -627,7 +627,12 @@ describe('escalation Persona Run and parallel dispatch', () => {
     it('validate-dispatch allocates one fresh Reviewer Run per bundle and returns them as one run_personas effect', () => {
       const { inputs, allocated } = sequencedInputs();
       const state = StateSchema.parse({ stage: 'validate', cursor: validateCursor });
-      const result = decide(state, { type: 'validate_dispatch', bundle_count: 2 }, DEFAULT_GRAPH, inputs);
+      const result = decide(
+        state,
+        { type: 'validate_dispatch', bundle_count: 2 },
+        DEFAULT_GRAPH,
+        inputs,
+      );
       const first = { ...reviewerRun('R-1') };
       const second = { ...reviewerRun('R-2') };
 
@@ -641,7 +646,12 @@ describe('escalation Persona Run and parallel dispatch', () => {
     it('validate-dispatch with one bundle issues one ordinary run_persona effect, since run_personas needs two Runs', () => {
       const { inputs, allocated } = sequencedInputs();
       const state = StateSchema.parse({ stage: 'validate', cursor: validateCursor });
-      const result = decide(state, { type: 'validate_dispatch', bundle_count: 1 }, DEFAULT_GRAPH, inputs);
+      const result = decide(
+        state,
+        { type: 'validate_dispatch', bundle_count: 1 },
+        DEFAULT_GRAPH,
+        inputs,
+      );
 
       expect(result.error).toBeUndefined();
       expect(allocated()).toBe(1);
@@ -656,7 +666,12 @@ describe('escalation Persona Run and parallel dispatch', () => {
         cursor: validateCursor,
         runs: { 'R-active': reviewerRun('R-active') },
       });
-      const result = decide(state, { type: 'validate_dispatch', bundle_count: 2 }, DEFAULT_GRAPH, inputs);
+      const result = decide(
+        state,
+        { type: 'validate_dispatch', bundle_count: 2 },
+        DEFAULT_GRAPH,
+        inputs,
+      );
 
       expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
       expect(allocated()).toBe(0);
@@ -665,7 +680,12 @@ describe('escalation Persona Run and parallel dispatch', () => {
     it('validate-dispatch refuses any Stage other than validate and allocates nothing', () => {
       const { inputs, allocated } = sequencedInputs();
       const state = StateSchema.parse({ stage: 'trace' });
-      const result = decide(state, { type: 'validate_dispatch', bundle_count: 2 }, DEFAULT_GRAPH, inputs);
+      const result = decide(
+        state,
+        { type: 'validate_dispatch', bundle_count: 2 },
+        DEFAULT_GRAPH,
+        inputs,
+      );
 
       expect(result).toMatchObject({ state, effects: [], error: { code: 'E_INVALID_TRANSITION' } });
       expect(allocated()).toBe(0);
@@ -824,7 +844,10 @@ describe('G-59 Red-phase escalation routing and reviewer_report', () => {
 
     it('lets synthesize-dispatch fire once both Reviewers have reported, and not before', () => {
       const { inputs, allocated } = sequencedInputs();
-      const state = StateSchema.parse({ stage: 'validate', runs: { 'R-A': reviewerA, 'R-B': reviewerB } });
+      const state = StateSchema.parse({
+        stage: 'validate',
+        runs: { 'R-A': reviewerA, 'R-B': reviewerB },
+      });
       const firstReported = decide(
         state,
         { type: 'reviewer_report', run_id: 'R-A', status: 0 },
@@ -855,7 +878,13 @@ describe('G-59 Red-phase escalation routing and reviewer_report', () => {
       expect(synthesized.effects).toEqual([
         {
           type: 'run_persona',
-          run: { id: 'R-1', stage: 'validate', persona: 'synthesizer', started_at: now, boot_id: bootId },
+          run: {
+            id: 'R-1',
+            stage: 'validate',
+            persona: 'synthesizer',
+            started_at: now,
+            boot_id: bootId,
+          },
         },
       ]);
       expect(allocated()).toBe(1);

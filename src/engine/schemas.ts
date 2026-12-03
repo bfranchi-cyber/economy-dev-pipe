@@ -438,7 +438,9 @@ export const SynthesizerResultSchema = z
         gaps: z.array(z.string().min(1)),
         per_ac: z
           .array(
-            z.object({ ac_id: AcceptanceCriterionIdSchema, resolution: z.string().min(1) }).strict(),
+            z
+              .object({ ac_id: AcceptanceCriterionIdSchema, resolution: z.string().min(1) })
+              .strict(),
           )
           .optional(),
       })
@@ -448,6 +450,7 @@ export const SynthesizerResultSchema = z
 export type SynthesizerResult = z.infer<typeof SynthesizerResultSchema>;
 
 export const HandoffReasonSchema = z.enum(['stuck', 'cross_module', 'spec_conflict']);
+export type HandoffReason = z.infer<typeof HandoffReasonSchema>;
 
 /** A structured Handoff (FR-24). The human fills reason, attempts, ask and constraints; the server fills the rest. */
 export const HandoffSchema = z
@@ -598,7 +601,6 @@ export type RunReport = z.infer<typeof RunReportSchema>;
 
 /** Stored Run Reports, keyed by the Run id each one reports. */
 const RunReportsSchema = filedUnderOwnId(RunReportSchema, (report) => report.run_id, 'Run Report');
-
 
 const RunReportEventSchema = z
   .object({

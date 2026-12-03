@@ -144,7 +144,10 @@ afterEach(async () => {
 });
 
 async function startWorkspace(options: AcceptanceOptions = {}): Promise<AcceptanceWorkspace> {
-  workspace = await createAcceptanceWorkspace(undefined, undefined, { profile: 'validate', ...options });
+  workspace = await createAcceptanceWorkspace(undefined, undefined, {
+    profile: 'validate',
+    ...options,
+  });
   return workspace;
 }
 
@@ -177,7 +180,12 @@ async function dispatchedRuns(ws: AcceptanceWorkspace): Promise<Run[]> {
 async function reportReview(
   ws: AcceptanceWorkspace,
   run: Run,
-  entries: readonly { ac_id: string; verdict: 'met' | 'partial' | 'missing'; evidence: string; gaps?: string[] }[],
+  entries: readonly {
+    ac_id: string;
+    verdict: 'met' | 'partial' | 'missing';
+    evidence: string;
+    gaps?: string[];
+  }[],
 ): Promise<void> {
   expectOk(
     await ws.run.run_report({
@@ -191,7 +199,11 @@ async function reportReview(
 }
 
 const MET_AC1 = [
-  { ac_id: 'AC-1', verdict: 'met' as const, evidence: 'src/add.mjs returns a + b; S1.1.1 asserts add(1, 2) is 3' },
+  {
+    ac_id: 'AC-1',
+    verdict: 'met' as const,
+    evidence: 'src/add.mjs returns a + b; S1.1.1 asserts add(1, 2) is 3',
+  },
 ];
 
 /** A Goal's Green and Refactor from its Green Run; returns the State after the Refactor's Checks. */
@@ -228,14 +240,18 @@ describe('validate demo (a): a partial Goal returns to Green, is fixed and re-va
     const reviewers = await dispatchedRuns(ws);
     expect(reviewers).toHaveLength(2);
     let record = await recordOf(ws);
-    const byGoal = Object.fromEntries(reviewers.map((run) => [record.review_bundles[run.id]?.goal, run]));
+    const byGoal = Object.fromEntries(
+      reviewers.map((run) => [record.review_bundles[run.id]?.goal, run]),
+    );
     const reviewerG1 = byGoal.G1;
     const reviewerG2 = byGoal.G2;
     if (reviewerG1 === undefined || reviewerG2 === undefined) {
       throw new Error('Each Goal must have its own Reviewer Run.');
     }
     // Each Reviewer receives only its own bundle, which names its AC and not the other Goal's.
-    const bundleG2 = JSON.stringify(expectOk(await ws.run.bundle_get({ key: KEY, run_id: reviewerG2.id })));
+    const bundleG2 = JSON.stringify(
+      expectOk(await ws.run.bundle_get({ key: KEY, run_id: reviewerG2.id })),
+    );
     expect(bundleG2).toContain('AC-2');
     expect(bundleG2).not.toContain('src/add.mjs');
     await expect(readFile(ticketPath(ws, 'review-bundle-1.md'), 'utf8')).resolves.toContain('AC-1');
@@ -277,18 +293,25 @@ describe('validate demo (a): a partial Goal returns to Green, is fixed and re-va
 
     // The partial verdict returns G2 to Green with its named gap; verdict.yml and the Memlog record it.
     record = await recordOf(ws);
-    expect(record.state).toMatchObject({ stage: 'implement:green', cursor: { goal: 'G2', phase: 'green' } });
+    expect(record.state).toMatchObject({
+      stage: 'implement:green',
+      cursor: { goal: 'G2', phase: 'green' },
+    });
     expect(record.review_bundles).toEqual({});
     await expect(readFile(ticketPath(ws, 'verdict.yml'), 'utf8')).resolves.toContain(
       'double(-3) is not shown to hold',
     );
     expect(await memlogMessages(ws)).toContainEqual(
-      expect.stringMatching(/^Validate returned G2 to Green; gaps: .*double\(-3\) is not shown to hold/),
+      expect.stringMatching(
+        /^Validate returned G2 to Green; gaps: .*double\(-3\) is not shown to hold/,
+      ),
     );
 
     // The fix extends S2.1.1 to a negative input; G2 passes Green, Refactor and Trace again, then re-validates.
     const fixed = await currentRun(ws);
-    await reportGoalPhase(ws, fixed.id, 'green', 'G2', ['S2.1.1'], { 'test/double.test.mjs': DOUBLE_TEST_FIXED });
+    await reportGoalPhase(ws, fixed.id, 'green', 'G2', ['S2.1.1'], {
+      'test/double.test.mjs': DOUBLE_TEST_FIXED,
+    });
     await advanceOn(ws, fixed.id);
     const refactor = await currentRun(ws);
     await reportGoalPhase(ws, refactor.id, 'refactor', 'G2', []);
@@ -299,9 +322,14 @@ describe('validate demo (a): a partial Goal returns to Green, is fixed and re-va
     const reviewersAgain = await recordOf(ws);
     const secondG1 = second.find((run) => reviewersAgain.review_bundles[run.id]?.goal === 'G1');
     const secondG2 = second.find((run) => reviewersAgain.review_bundles[run.id]?.goal === 'G2');
-    if (secondG1 === undefined || secondG2 === undefined) throw new Error('Re-validate must dispatch both Goals.');
+    if (secondG1 === undefined || secondG2 === undefined)
+      throw new Error('Re-validate must dispatch both Goals.');
     await reportReview(ws, secondG2, [
-      { ac_id: 'AC-2', verdict: 'met', evidence: 'test/double.test.mjs asserts double(4) is 8 and double(-3) is -6' },
+      {
+        ac_id: 'AC-2',
+        verdict: 'met',
+        evidence: 'test/double.test.mjs asserts double(4) is 8 and double(-3) is -6',
+      },
     ]);
     await reportReview(ws, secondG1, MET_AC1);
     const synthesizerAgain = await currentRun(ws);
@@ -323,11 +351,18 @@ describe('validate demo (a): a partial Goal returns to Green, is fixed and re-va
 
     // The clean verdict records the validated HEAD and reaches the push Gate.
     const head = (await ws.repo.git(['rev-parse', 'HEAD'])).trim();
-    expect(expectOk(await ws.ticket.state_get({ key: KEY }))).toMatchObject({ type: 'open_gate', kind: 'push' });
+    expect(expectOk(await ws.ticket.state_get({ key: KEY }))).toMatchObject({
+      type: 'open_gate',
+      kind: 'push',
+    });
     record = await recordOf(ws);
     expect(record.state.validated_head).toBe(head);
-    await expect(readFile(ticketPath(ws, 'verdict.yml'), 'utf8')).resolves.toContain('verdict: pass');
-    expect(await memlogMessages(ws)).toContainEqual(`Validate passed every Goal; HEAD ${head} is validated.`);
+    await expect(readFile(ticketPath(ws, 'verdict.yml'), 'utf8')).resolves.toContain(
+      'verdict: pass',
+    );
+    expect(await memlogMessages(ws)).toContainEqual(
+      `Validate passed every Goal; HEAD ${head} is validated.`,
+    );
   }, 240_000);
 });
 
@@ -350,8 +385,21 @@ describe('escalation demo (b): a stuck Run hands off, is escalated on the chosen
         constraints: ['keep the add signature'],
       }),
     ).handoff;
-    expect(handoff).toMatchObject({ id: 'H-1', run_id: green.id, goal: 'G1', phase: 'green', model: 'model-cheap-test' });
-    expectOk(await ws.run.run_report({ key: KEY, run_id: green.id, status: 2, summary: 'Stuck on the sum rule.' }));
+    expect(handoff).toMatchObject({
+      id: 'H-1',
+      run_id: green.id,
+      goal: 'G1',
+      phase: 'green',
+      model: 'model-cheap-test',
+    });
+    expectOk(
+      await ws.run.run_report({
+        key: KEY,
+        run_id: green.id,
+        status: 2,
+        summary: 'Stuck on the sum rule.',
+      }),
+    );
     expect(await advanceOn(ws, green.id)).toMatchObject({ stage: 'escalation' });
 
     // The escalation Gate names the Handoff and offers the models, the high Tier's first pre-selected.
@@ -363,10 +411,19 @@ describe('escalation demo (b): a stuck Run hands off, is escalated on the chosen
 
     // Approving with the cheap model issues the escalation Run on that model, not the pre-selected one.
     expectOk(
-      await ws.ticket.gate_confirm({ key: KEY, gate_id: gate.id, decision: 'approve', model: 'model-cheap-test' }),
+      await ws.ticket.gate_confirm({
+        key: KEY,
+        gate_id: gate.id,
+        decision: 'approve',
+        model: 'model-cheap-test',
+      }),
     );
     const escalation = await currentRun(ws);
-    expect(escalation).toMatchObject({ stage: 'escalation_run', persona: 'escalation', model: 'model-cheap-test' });
+    expect(escalation).toMatchObject({
+      stage: 'escalation_run',
+      persona: 'escalation',
+      model: 'model-cheap-test',
+    });
     expect((await recordOf(ws)).state.runs).toHaveProperty(escalation.id);
 
     // The escalation Run resolves the Goal, commits its change and reports resolved.
@@ -388,7 +445,11 @@ describe('escalation demo (b): a stuck Run hands off, is escalated on the chosen
         summary: 'Resolved.',
         result: {
           kind: 'escalation',
-          entry: { status: 'resolved', summary: 'add now returns the sum', files_changed: ['src/add.mjs'] },
+          entry: {
+            status: 'resolved',
+            summary: 'add now returns the sum',
+            files_changed: ['src/add.mjs'],
+          },
         },
       }),
     );
@@ -403,7 +464,10 @@ describe('escalation demo (b): a stuck Run hands off, is escalated on the chosen
       ),
     );
     // The next directive follows Checks: the Green Goal moves on to its Refactor.
-    expect(await currentRun(ws)).toMatchObject({ stage: 'implement:refactor', persona: 'refactorer' });
+    expect(await currentRun(ws)).toMatchObject({
+      stage: 'implement:refactor',
+      persona: 'refactorer',
+    });
   }, 240_000);
 });
 
@@ -421,9 +485,17 @@ describe('validate retries (c): a failing bundle is retried alone and checkpoint
   it('retries the failed bundle alone once the round is idle, then opens loop_checkpoint', async () => {
     const ws = await startWorkspace({ reviewBundleTokens: SPLITTING_BUDGET });
     const [failing, sibling] = await splitValidate(ws);
-    if (failing === undefined || sibling === undefined) throw new Error('Expected two Reviewer Runs.');
+    if (failing === undefined || sibling === undefined)
+      throw new Error('Expected two Reviewer Runs.');
 
-    expectOk(await ws.run.run_report({ key: KEY, run_id: failing.id, status: 1, summary: 'Reviewer failed its bundle.' }));
+    expectOk(
+      await ws.run.run_report({
+        key: KEY,
+        run_id: failing.id,
+        status: 1,
+        summary: 'Reviewer failed its bundle.',
+      }),
+    );
     // The sibling is still active: the directive serves it, and the failed bundle waits for the round.
     expect(await currentRun(ws)).toMatchObject({ id: sibling.id, persona: 'reviewer' });
     expect((await recordOf(ws)).state.runs).not.toHaveProperty(failing.id);
@@ -439,9 +511,13 @@ describe('validate retries (c): a failing bundle is retried alone and checkpoint
     expect(record.snapshots).toHaveProperty(startSnapshotKey(retry.id));
 
     // Repeated status 1 on the same bundle reaches checkpoint.n (3); the next directive asks the human.
-    expectOk(await ws.run.run_report({ key: KEY, run_id: retry.id, status: 1, summary: 'Failed again.' }));
+    expectOk(
+      await ws.run.run_report({ key: KEY, run_id: retry.id, status: 1, summary: 'Failed again.' }),
+    );
     retry = await currentRun(ws);
-    expectOk(await ws.run.run_report({ key: KEY, run_id: retry.id, status: 1, summary: 'Failed again.' }));
+    expectOk(
+      await ws.run.run_report({ key: KEY, run_id: retry.id, status: 1, summary: 'Failed again.' }),
+    );
     expect(expectOk(await ws.ticket.state_get({ key: KEY }))).toMatchObject({
       type: 'open_gate',
       kind: 'ask_human',
@@ -459,12 +535,17 @@ describe('validate checkpoint-continue (d): a human continue re-dispatches the s
   it('re-dispatches only the bundle with no result on the next state_get after continue', async () => {
     const ws = await startWorkspace({ reviewBundleTokens: SPLITTING_BUDGET });
     const [failing, sibling] = await splitValidate(ws);
-    if (failing === undefined || sibling === undefined) throw new Error('Expected two Reviewer Runs.');
-    expectOk(await ws.run.run_report({ key: KEY, run_id: failing.id, status: 1, summary: 'Failed.' }));
+    if (failing === undefined || sibling === undefined)
+      throw new Error('Expected two Reviewer Runs.');
+    expectOk(
+      await ws.run.run_report({ key: KEY, run_id: failing.id, status: 1, summary: 'Failed.' }),
+    );
     await reportReview(ws, sibling, MET_AC1);
     let retry = await currentRun(ws);
     for (let attempt = 2; attempt <= 3; attempt += 1) {
-      expectOk(await ws.run.run_report({ key: KEY, run_id: retry.id, status: 1, summary: 'Failed.' }));
+      expectOk(
+        await ws.run.run_report({ key: KEY, run_id: retry.id, status: 1, summary: 'Failed.' }),
+      );
       if (attempt < 3) retry = await currentRun(ws);
     }
     // The third failure reaches checkpoint.n: the next directive opens the loop_checkpoint Ask Human Gate.

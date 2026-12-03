@@ -217,7 +217,14 @@ const rowDefinitions: readonly RowDefinition[] = [
     'strengthen_test',
   ],
   // A resolved escalation from a Red or Triage Goal Phase re-enters triage, as G-9 does; G-25 keeps the Green and Refactor cases.
-  ['G-59', 'escalation_run', 'escalation_result', 'resolved_before_green', 'implement:triage', 'tool'],
+  [
+    'G-59',
+    'escalation_run',
+    'escalation_result',
+    'resolved_before_green',
+    'implement:triage',
+    'tool',
+  ],
   // A stuck escalation Run reopens the escalation Gate, as G-21 does for a Goal Phase; scoped to escalation_run only (FR-25).
   ['G-60', 'escalation_run', 'run_report', 'status_2', 'escalation', 'persona', undefined, 2],
 ];
